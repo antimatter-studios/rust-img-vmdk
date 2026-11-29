@@ -7,7 +7,6 @@
 //! outside the scope of this single-source API.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::ops::ControlFlow;
 
 use fs_core::layers::{
     Candidate, CandidateKind, CandidateState, Capabilities, Damage, DamageKind, DamageReport,

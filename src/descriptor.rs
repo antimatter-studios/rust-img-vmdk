@@ -146,7 +146,7 @@ fn without_hex_prefix(cid: &str) -> &str {
 pub(crate) fn explicitly_standalone(text: &str) -> bool {
     text.lines()
         .filter_map(|line| parse_kv(line.trim_end_matches('\0'), "parentCID"))
-        .last()
+        .next_back()
         .is_some_and(|cid| without_hex_prefix(cid.trim()).eq_ignore_ascii_case(NO_PARENT_CID))
 }
 
