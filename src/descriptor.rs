@@ -128,14 +128,26 @@ fn declares_parent(hint: Option<&str>, cid: Option<&str>) -> bool {
     let names_a_parent_file = hint.map(str::trim).is_some_and(|h| !h.is_empty());
 
     let carries_a_child_cid = cid.map(str::trim).is_some_and(|c| {
-        let c = c
-            .strip_prefix("0x")
-            .or_else(|| c.strip_prefix("0X"))
-            .unwrap_or(c);
-        !c.is_empty() && !c.eq_ignore_ascii_case(NO_PARENT_CID)
+        let cid = without_hex_prefix(c);
+        !cid.is_empty() && !cid.eq_ignore_ascii_case(NO_PARENT_CID)
     });
 
     names_a_parent_file || carries_a_child_cid
+}
+
+fn without_hex_prefix(cid: &str) -> &str {
+    cid.strip_prefix("0x")
+        .or_else(|| cid.strip_prefix("0X"))
+        .unwrap_or(cid)
+}
+
+/// After a descriptor passes the strict parser, salvage still needs an
+/// explicit no-parent claim before synthesizing bytes for unallocated grains.
+pub(crate) fn explicitly_standalone(text: &str) -> bool {
+    text.lines()
+        .filter_map(|line| parse_kv(line.trim_end_matches('\0'), "parentCID"))
+        .last()
+        .is_some_and(|cid| without_hex_prefix(cid.trim()).eq_ignore_ascii_case(NO_PARENT_CID))
 }
 
 /// Match `key="value"` (or `key=value`) and return the value if `key`

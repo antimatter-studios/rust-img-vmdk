@@ -249,11 +249,11 @@ pub struct VmdkReader {
 /// binary search: a grain directory can name tens of thousands of
 /// tables, and the read path asks once per grain.
 #[derive(Debug, Default)]
-struct Extents(Vec<(u64, u64)>);
+pub(crate) struct Extents(Vec<(u64, u64)>);
 
 impl Extents {
     /// Add `[start, end)`, merging it with anything it touches.
-    fn insert(&mut self, start: u64, end: u64) {
+    pub(crate) fn insert(&mut self, start: u64, end: u64) {
         if start >= end {
             return;
         }
@@ -269,7 +269,7 @@ impl Extents {
     }
 
     /// Whether `[start, end)` shares a byte with the set.
-    fn overlaps(&self, start: u64, end: u64) -> bool {
+    pub(crate) fn overlaps(&self, start: u64, end: u64) -> bool {
         let i = self.0.partition_point(|&(_, e)| e <= start);
         self.0.get(i).is_some_and(|&(s, _)| s < end)
     }
@@ -1609,7 +1609,10 @@ fn looks_like_a_sparse_extent(dev: &Arc<dyn BlockRead>, dev_size: u64) -> Result
 /// 3000000  cap=5860    RW 5860 SPARSE
 /// 64M      cap=131072  RW 131072 SPARSE
 /// ```
-fn descriptor_agrees_with_header(desc: &Descriptor, header: &SparseHeader) -> Result<()> {
+pub(crate) fn descriptor_agrees_with_header(
+    desc: &Descriptor,
+    header: &SparseHeader,
+) -> Result<()> {
     let extent = match desc.extents.as_slice() {
         [one] => one,
         // A descriptor with no extent line at all describes no data.
@@ -1655,14 +1658,14 @@ fn descriptor_agrees_with_header(desc: &Descriptor, header: &SparseHeader) -> Re
 
 /// The largest grain, in sectors, a stream-optimized image may declare:
 /// qemu's limit for any VMDK, 1 GiB.
-const MAX_STREAM_OPTIMIZED_GRAIN_SECTORS: u64 = 0x20_0000;
+pub(crate) const MAX_STREAM_OPTIMIZED_GRAIN_SECTORS: u64 = 0x20_0000;
 
 /// zlib's conservative `deflateBound`: no zlib stream of `len` bytes is
 /// longer, whatever the compression settings. Saturating, because
 /// `len` is a grain size the image declares and may be near `u64::MAX`,
 /// where the sum would overflow; a saturated bound only ever admits
 /// more, and the record length it is compared with is a `u32`.
-fn deflate_bound(len: u64) -> u64 {
+pub(crate) fn deflate_bound(len: u64) -> u64 {
     len.saturating_add(len >> 5)
         .saturating_add(len >> 7)
         .saturating_add(len >> 11)

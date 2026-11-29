@@ -24,6 +24,9 @@
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
+use fs_core::layers::Extent;
+use fs_core::{BlockRead, FileDevice};
+use img_vmdk::salvage::VmdkSalvage;
 use img_vmdk::VmdkReader;
 
 mod common;
@@ -448,6 +451,16 @@ fn a_stream_optimized_image_with_its_directory_in_the_footer_reads_back() {
     let mut whole = vec![0u8; data.len()];
     r.read_at(0, &mut whole).unwrap();
     assert!(whole == data, "read through the footer's directory differs");
+
+    // Exact same QEMU-produced grains, but the leading header is gone.
+    bytes[..512].fill(0);
+    std::fs::write(&footer, &bytes).unwrap();
+    let source = FileDevice::open(&footer).unwrap();
+    let disk = VmdkSalvage::new().virtual_disk(&source).unwrap();
+    assert!(disk.unknown().is_empty(), "{:?}", disk.unknown());
+    whole.fill(0xaa);
+    disk.read_at(0, &mut whole).unwrap();
+    assert_eq!(whole, data);
 }
 
 /// A grain-table entry that names something other than its own compressed
@@ -706,6 +719,46 @@ fn our_reader_matches_qemu_populated_pattern() {
     let mut buf = vec![0u8; data.len()];
     r.read_at(0, &mut buf).unwrap();
     assert_eq!(buf, data, "byte mismatch reading qemu-produced VMDK");
+}
+
+/// Compare surviving bytes with QEMU's raw conversion of the same image.
+#[test]
+fn salvage_recovers_qemus_redundant_grains_and_refuses_lost_grains() {
+    const GRAIN: usize = 64 * 1024;
+    let raw = raw_path("salvage-source");
+    let reference = raw_path("salvage-reference");
+    let vmdk = vmdk_path("salvage");
+    std::fs::write(&raw, pattern(4 * GRAIN)).unwrap();
+    qemu_convert_raw_to_vmdk(&raw, &vmdk);
+    qemu_convert_vmdk_to_raw(&vmdk, &reference);
+    let expected = std::fs::read(&reference).unwrap();
+
+    let bytes = std::fs::read(&vmdk).unwrap();
+    let header = img_vmdk::SparseHeader::parse(&bytes).unwrap();
+    assert_eq!(header.grain_size, 128);
+    assert!(header.has_redundant_grain_directory());
+    let table = |sector: u64| {
+        let offset = (512 * sector) as usize;
+        let table = u32::from_le_bytes(bytes[offset..offset + 4].try_into().unwrap());
+        assert_ne!(table, 0);
+        u64::from(table) * 512
+    };
+    let primary = table(header.gd_offset);
+    let backup = table(header.rgd_offset);
+    let bad = u32::MAX.to_le_bytes();
+    common::patch(&vmdk, primary, &bad);
+    common::patch(&vmdk, primary + 4, &bad);
+    common::patch(&vmdk, backup + 4, &bad);
+
+    let source = FileDevice::open(&vmdk).unwrap();
+    let disk = VmdkSalvage::new().virtual_disk(&source).unwrap();
+    assert_eq!(disk.unknown(), [Extent::new(GRAIN as u64, GRAIN as u64)]);
+    let mut recovered = vec![0; GRAIN];
+    disk.read_at(0, &mut recovered).unwrap();
+    assert_eq!(recovered, expected[..GRAIN]);
+    assert!(disk.read_at(GRAIN as u64, &mut recovered).is_err());
+    disk.read_at((2 * GRAIN) as u64, &mut recovered).unwrap();
+    assert_eq!(recovered, expected[2 * GRAIN..3 * GRAIN]);
 }
 
 /// Cross-read (zeroed grain): qemu punches a hole into an image created
