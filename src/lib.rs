@@ -19,6 +19,7 @@ pub mod descriptor;
 pub mod error;
 pub mod header;
 pub mod reader;
+pub mod salvage;
 
 pub use error::{Error, Result};
 pub use header::{SparseHeader, MAGIC};
