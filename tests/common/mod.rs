@@ -92,6 +92,170 @@ pub fn patch(path: &Path, offset: u64, bytes: &[u8]) {
     f.flush().expect("flush patched fixture");
 }
 
+// ---------------------------------------------------------------------------
+// Images stay on disk
+// ---------------------------------------------------------------------------
+//
+// A test that needs an image keeps it in a file and holds only the piece it
+// is working on: a structure it reads, or a mebibyte of a comparison. On
+// disk an image's bytes are the page cache, which the kernel gives back
+// under pressure; in a `Vec` they are the test process's own for as long as
+// the test runs, multiplied by every test libtest runs at once.
+// tests/scripts/test-images-on-disk.sh refuses the patterns that held them.
+
+/// How much of a file a comparison or a generated write holds at once.
+pub const CHUNK: usize = 1 << 20;
+
+/// The most [`read_region`] returns: a structure, never an image.
+pub const READ_LIMIT: usize = 16 << 20;
+
+/// The `len` bytes at `offset` in the file at `path`.
+///
+/// # Panics
+///
+/// Past [`READ_LIMIT`], or past the end of the file.
+pub fn read_region(path: &Path, offset: u64, len: usize) -> Vec<u8> {
+    use std::io::{Read, Seek, SeekFrom};
+    assert!(
+        len <= READ_LIMIT,
+        "read {len} bytes: a test reads structures, never an image"
+    );
+    let mut f =
+        std::fs::File::open(path).unwrap_or_else(|e| panic!("open {}: {e}", path.display()));
+    f.seek(SeekFrom::Start(offset)).expect("seek the image");
+    let mut buf = vec![0u8; len];
+    f.read_exact(&mut buf)
+        .unwrap_or_else(|e| panic!("read {len} bytes at {offset} of {}: {e}", path.display()));
+    buf
+}
+
+/// The little-endian `u32` at `offset` in the file at `path`.
+pub fn u32_at(path: &Path, offset: u64) -> u32 {
+    u32::from_le_bytes(read_region(path, offset, 4).try_into().unwrap())
+}
+
+/// The little-endian `u64` at `offset` in the file at `path`.
+pub fn u64_at(path: &Path, offset: u64) -> u64 {
+    u64::from_le_bytes(read_region(path, offset, 8).try_into().unwrap())
+}
+
+/// The length of the file at `path`.
+pub fn file_len(path: &Path) -> u64 {
+    std::fs::metadata(path)
+        .unwrap_or_else(|e| panic!("stat {}: {e}", path.display()))
+        .len()
+}
+
+/// A copy of the file at `path` as it is now, made by the file system
+/// rather than through a buffer, and removed on drop.
+pub fn snapshot(path: &Path) -> TempPath {
+    let copy = TempPath::new("snapshot");
+    std::fs::copy(path, &copy).unwrap_or_else(|e| panic!("copy {}: {e}", path.display()));
+    copy
+}
+
+/// Append `bytes` to the end of the file at `path`.
+pub fn append(path: &Path, bytes: &[u8]) {
+    use std::io::Write;
+    std::fs::OpenOptions::new()
+        .append(true)
+        .open(path)
+        .and_then(|mut f| f.write_all(bytes))
+        .unwrap_or_else(|e| panic!("append to {}: {e}", path.display()));
+}
+
+/// Grow the file at `path` by `more` zero bytes, without writing them.
+pub fn extend_by(path: &Path, more: u64) {
+    let f = std::fs::OpenOptions::new()
+        .write(true)
+        .open(path)
+        .unwrap_or_else(|e| panic!("open {}: {e}", path.display()));
+    let len = f.metadata().expect("stat the image").len();
+    f.set_len(len + more)
+        .unwrap_or_else(|e| panic!("extend {}: {e}", path.display()));
+}
+
+/// Write a file of `len` bytes whose byte `i` is the `i`-th value of
+/// `next`, a [`CHUNK`] at a time. `next` is called once per byte, in
+/// order, so a generator that carries state works.
+pub fn write_generated(path: &Path, len: u64, mut next: impl FnMut(u64) -> u8) {
+    use std::io::Write;
+    let mut f = std::io::BufWriter::with_capacity(
+        CHUNK,
+        std::fs::File::create(path).unwrap_or_else(|e| panic!("create {}: {e}", path.display())),
+    );
+    let mut chunk = Vec::with_capacity(CHUNK);
+    let mut at = 0u64;
+    while at < len {
+        chunk.clear();
+        let want = (len - at).min(CHUNK as u64);
+        chunk.extend((at..at + want).map(&mut next));
+        f.write_all(&chunk).expect("write the generated file");
+        at += want;
+    }
+    f.flush().expect("flush the generated file");
+}
+
+/// Where two files first differ, compared a [`CHUNK`] at a time: `None`
+/// when they hold the same bytes. Files of different lengths differ at
+/// the end of the shorter one, if nowhere before it.
+pub fn first_difference(a: &Path, b: &Path) -> Option<u64> {
+    let (len_a, len_b) = (file_len(a), file_len(b));
+    let shorter = len_a.min(len_b);
+    first_difference_in(a, b, 0, shorter).or((len_a != len_b).then_some(shorter))
+}
+
+/// Where the `len` bytes from `offset` first differ between two files,
+/// compared a [`CHUNK`] at a time.
+pub fn first_difference_in(a: &Path, b: &Path, offset: u64, len: u64) -> Option<u64> {
+    first_read_difference(b, offset, len, |at, buf| {
+        buf.copy_from_slice(&read_region(a, at, buf.len()));
+        Ok::<(), std::convert::Infallible>(())
+    })
+}
+
+/// Where `read`, given an offset and a buffer to fill, first disagrees with
+/// the `len` bytes from `offset` in the file `expected`, compared a
+/// [`CHUNK`] at a time. A failed read panics, naming where. The buffer is
+/// filled with `0xAA` before each read, so a read that leaves bytes
+/// unwritten does not pass on what the last one left.
+pub fn first_read_difference<E: std::fmt::Debug>(
+    expected: &Path,
+    offset: u64,
+    len: u64,
+    mut read: impl FnMut(u64, &mut [u8]) -> Result<(), E>,
+) -> Option<u64> {
+    let mut got = vec![0u8; CHUNK];
+    let mut at = offset;
+    let end = offset + len;
+    while at < end {
+        let want = (end - at).min(CHUNK as u64) as usize;
+        got[..want].fill(0xAA);
+        read(at, &mut got[..want]).unwrap_or_else(|e| panic!("read {want} bytes at {at}: {e:?}"));
+        let theirs = read_region(expected, at, want);
+        if let Some(i) = got[..want].iter().zip(&theirs).position(|(x, y)| x != y) {
+            return Some(at + i as u64);
+        }
+        at += want as u64;
+    }
+    None
+}
+
+/// Whether every one of the `len` bytes from `offset` in the file at `path`
+/// is `byte`, read a [`CHUNK`] at a time.
+pub fn region_is(path: &Path, offset: u64, len: u64, byte: u8) -> bool {
+    let mut at = offset;
+    let end = offset + len;
+    while at < end {
+        let want = (end - at).min(CHUNK as u64) as usize;
+        if read_region(path, at, want).iter().any(|&b| b != byte) {
+            return false;
+        }
+        at += want as u64;
+    }
+    true
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
