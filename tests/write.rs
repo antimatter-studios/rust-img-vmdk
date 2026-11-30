@@ -23,7 +23,7 @@ use img_vmdk::header::{
 use img_vmdk::VmdkReader;
 
 mod common;
-use common::{patch, TempPath, WriteAt};
+use common::{first_difference, patch, snapshot, TempPath, WriteAt};
 
 /// Self-deleting, so a panicking assertion leaves nothing behind.
 fn tmp_path(name: &str) -> TempPath {
@@ -716,7 +716,7 @@ fn a_malformed_content_id_refuses_a_writable_open() {
             DESC_OFF_SECTOR * SECTOR,
             &descriptor_sector_with_cid(cid),
         );
-        let before = std::fs::read(&path).unwrap();
+        let before = snapshot(&path);
 
         match VmdkReader::open_rw(&path) {
             Err(img_vmdk::Error::Corrupt(msg)) => assert!(
@@ -729,8 +729,8 @@ fn a_malformed_content_id_refuses_a_writable_open() {
             }
         }
         assert_eq!(
-            before,
-            std::fs::read(&path).unwrap(),
+            first_difference(&before, &path),
+            None,
             "CID={cid:?}: the file changed"
         );
         VmdkReader::open(&path).expect("a read-only open does not need the CID");
@@ -754,13 +754,13 @@ fn a_short_content_id_with_no_room_to_widen_refuses_a_writable_open() {
     }
     sector[SECTOR as usize - 1] = b'\n';
     patch(&path, DESC_OFF_SECTOR * SECTOR, &sector);
-    let before = std::fs::read(&path).unwrap();
+    let before = snapshot(&path);
 
     assert!(
         matches!(VmdkReader::open_rw(&path), Err(img_vmdk::Error::Corrupt(_))),
         "a short CID with no room to widen must refuse the writable open"
     );
-    assert_eq!(before, std::fs::read(&path).unwrap(), "the file changed");
+    assert_eq!(first_difference(&before, &path), None, "the file changed");
 }
 
 /// Where the eight hex digits of the descriptor's `CID=` value sit.

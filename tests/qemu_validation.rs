@@ -30,7 +30,10 @@ use img_vmdk::salvage::VmdkSalvage;
 use img_vmdk::VmdkReader;
 
 mod common;
-use common::TempPath;
+use common::{
+    file_len, first_difference_in, first_read_difference, patch, read_region, region_is, u32_at,
+    u64_at, TempPath,
+};
 
 const QEMU_IMG: &str = "qemu-img";
 const QEMU_IO: &str = "qemu-io";
@@ -222,7 +225,18 @@ fn qemu_virtual_size(path: &Path) -> u64 {
 }
 
 fn pattern(len: usize) -> Vec<u8> {
-    (0..len).map(|i| (i % 251) as u8).collect()
+    (0..len as u64).map(pattern_byte).collect()
+}
+
+/// Byte `i` of [`pattern`].
+fn pattern_byte(i: u64) -> u8 {
+    (i % 251) as u8
+}
+
+/// A file of `len` bytes of [`pattern`], written a chunk at a time: the
+/// pattern is never held whole.
+fn write_pattern(path: &Path, len: u64) {
+    common::write_generated(path, len, pattern_byte);
 }
 
 #[test]
@@ -297,7 +311,7 @@ fn a_flat_or_split_descriptor_names_its_create_type_rather_than_denying_it_is_a_
 fn the_revisions_qemu_writes_are_the_revisions_we_accept() {
     let dir = TempDir::new("versions");
     let raw = dir.join("src.raw");
-    std::fs::write(&raw, pattern(2 * 1024 * 1024)).unwrap();
+    write_pattern(&raw, 2 * 1024 * 1024);
 
     let plain = dir.join("plain.vmdk");
     qemu_convert_raw_to_vmdk(&raw, &plain);
@@ -340,35 +354,31 @@ fn the_revisions_qemu_writes_are_the_revisions_we_accept() {
     assert_eq!(buf, pattern(4096));
 }
 
+/// The length of [`write_stream_source`]'s file.
+const STREAM_LEN: u64 = 2 * 1024 * 1024 + 12345;
+
 /// Bytes that are partly zero, so qemu leaves some grains unallocated, and
-/// partly varied, so compressed grains differ in length.
-fn stream_source() -> Vec<u8> {
-    let mut data = vec![0u8; 2 * 1024 * 1024 + 12345];
+/// partly varied, so compressed grains differ in length. Written to `path`
+/// a chunk at a time, never held whole.
+fn write_stream_source(path: &Path) {
     let mut x = 0x9E37_79B9u32;
-    for (i, byte) in data.iter_mut().enumerate() {
+    common::write_generated(path, STREAM_LEN, |i| {
+        let i = i as usize;
         if (i / 65536) % 3 == 1 {
-            continue;
+            return 0;
         }
         x = x.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
-        *byte = if i % 97 < 40 {
+        if i % 97 < 40 {
             (x >> 24) as u8
         } else {
             (i % 251) as u8
-        };
-    }
-    data
+        }
+    });
 }
 
-/// Cross-read (stream-optimized, #48): the layout inside every OVA reads
-/// back byte for byte -- whole, and in unaligned pieces that start and end
-/// inside compressed grains -- and is refused for writing.
-#[test]
-fn our_reader_matches_a_qemu_stream_optimized_image() {
-    let dir = TempDir::new("stream-read");
-    let raw = dir.join("src.raw");
-    let data = stream_source();
-    std::fs::write(&raw, &data).unwrap();
-    let stream = dir.join("stream.vmdk");
+/// Convert the raw image at `raw` to a qemu stream-optimized VMDK at
+/// `stream`.
+fn qemu_convert_raw_to_stream(raw: &Path, stream: &Path) {
     assert_qemu(&[
         "convert",
         "-f",
@@ -380,28 +390,39 @@ fn our_reader_matches_a_qemu_stream_optimized_image() {
         raw.to_str().unwrap(),
         stream.to_str().unwrap(),
     ]);
+}
+
+/// Cross-read (stream-optimized, #48): the layout inside every OVA reads
+/// back byte for byte -- whole, and in unaligned pieces that start and end
+/// inside compressed grains -- and is refused for writing.
+#[test]
+fn our_reader_matches_a_qemu_stream_optimized_image() {
+    let dir = TempDir::new("stream-read");
+    let (raw, stream) = stream_image(&dir);
     assert!(
-        std::fs::metadata(&stream).unwrap().len() < data.len() as u64 / 2,
+        file_len(&stream) < STREAM_LEN / 2,
         "fixture: the grains must actually be compressed"
     );
 
     let r = VmdkReader::open(&stream).unwrap();
     assert!(r.header().is_stream_optimized());
-    let mut whole = vec![0xAAu8; data.len()];
-    r.read_at(0, &mut whole).unwrap();
+    let differs = first_read_difference(&raw, 0, STREAM_LEN, |at, buf| r.read_at(at, buf));
     assert!(
-        whole == data,
-        "the whole stream-optimized disk read back differently"
+        differs.is_none(),
+        "the whole stream-optimized disk read back differently, first at byte {differs:?}"
     );
     for (at, len) in [
         (100, 5),
         (65_530, 20),
         (131_000, 70_000),
-        (data.len() - 7, 7),
+        (STREAM_LEN as usize - 7, 7),
     ] {
         let mut piece = vec![0xAAu8; len];
         r.read_at(at as u64, &mut piece).unwrap();
-        assert!(piece == data[at..at + len], "piece at {at}+{len}");
+        assert!(
+            piece == read_region(&raw, at as u64, len),
+            "piece at {at}+{len}"
+        );
     }
 
     match VmdkReader::open_rw(&stream) {
@@ -420,47 +441,34 @@ fn our_reader_matches_a_qemu_stream_optimized_image() {
 #[test]
 fn a_stream_optimized_image_with_its_directory_in_the_footer_reads_back() {
     let dir = TempDir::new("stream-footer");
-    let raw = dir.join("src.raw");
-    let data = stream_source();
-    std::fs::write(&raw, &data).unwrap();
-    let stream = dir.join("stream.vmdk");
-    assert_qemu(&[
-        "convert",
-        "-f",
-        "raw",
-        "-O",
-        "vmdk",
-        "-o",
-        "subformat=streamOptimized",
-        raw.to_str().unwrap(),
-        stream.to_str().unwrap(),
-    ]);
-    let mut bytes = std::fs::read(&stream).unwrap();
-    let header: Vec<u8> = bytes[..512].to_vec();
-    bytes[56..64].copy_from_slice(&u64::MAX.to_le_bytes());
+    let (raw, stream) = stream_image(&dir);
+    let footer = dir.join("footer.vmdk");
+    std::fs::copy(&stream, &footer).unwrap();
+    let header = read_region(&stream, 0, 512);
+    patch(&footer, 56, &u64::MAX.to_le_bytes());
     // footer marker (size 0, type 3), footer header, end-of-stream marker
     let mut marker = vec![0u8; 512];
     marker[12..16].copy_from_slice(&3u32.to_le_bytes());
-    bytes.extend_from_slice(&marker);
-    bytes.extend_from_slice(&header);
-    bytes.extend_from_slice(&[0u8; 512]);
-    let footer = dir.join("footer.vmdk");
-    std::fs::write(&footer, &bytes).unwrap();
+    common::append(&footer, &marker);
+    common::append(&footer, &header);
+    common::append(&footer, &[0u8; 512]);
 
     let r = VmdkReader::open(&footer).expect("the footer names the grain directory");
-    let mut whole = vec![0u8; data.len()];
-    r.read_at(0, &mut whole).unwrap();
-    assert!(whole == data, "read through the footer's directory differs");
+    let differs = first_read_difference(&raw, 0, STREAM_LEN, |at, buf| r.read_at(at, buf));
+    assert!(
+        differs.is_none(),
+        "read through the footer's directory differs, first at byte {differs:?}"
+    );
 
     // Exact same QEMU-produced grains, but the leading header is gone.
-    bytes[..512].fill(0);
-    std::fs::write(&footer, &bytes).unwrap();
+    patch(&footer, 0, &[0u8; 512]);
     let source = FileDevice::open(&footer).unwrap();
     let disk = VmdkSalvage::new().virtual_disk(&source).unwrap();
     assert!(disk.unknown().is_empty(), "{:?}", disk.unknown());
-    whole.fill(0xaa);
-    disk.read_at(0, &mut whole).unwrap();
-    assert_eq!(whole, data);
+    assert_eq!(
+        first_read_difference(&raw, 0, STREAM_LEN, |at, buf| disk.read_at(at, buf)),
+        None
+    );
 }
 
 /// A grain-table entry that names something other than its own compressed
@@ -469,36 +477,18 @@ fn a_stream_optimized_image_with_its_directory_in_the_footer_reads_back() {
 #[test]
 fn a_grain_entry_naming_the_wrong_record_is_refused() {
     let dir = TempDir::new("stream-wrong");
-    let raw = dir.join("src.raw");
-    let data = stream_source();
-    std::fs::write(&raw, &data).unwrap();
-    let stream = dir.join("stream.vmdk");
-    assert_qemu(&[
-        "convert",
-        "-f",
-        "raw",
-        "-O",
-        "vmdk",
-        "-o",
-        "subformat=streamOptimized",
-        raw.to_str().unwrap(),
-        stream.to_str().unwrap(),
-    ]);
-    let bytes = std::fs::read(&stream).unwrap();
-    let gd = u64::from_le_bytes(bytes[56..64].try_into().unwrap()) as usize * 512;
-    let gt = u32::from_le_bytes(bytes[gd..gd + 4].try_into().unwrap()) as usize * 512;
-    let entry =
-        |i: usize| u32::from_le_bytes(bytes[gt + 4 * i..gt + 4 * i + 4].try_into().unwrap());
+    let (_, stream) = stream_image(&dir);
+    let gt = grain_entry_at(&stream, 0);
+    let entry = |i: u64| u32_at(&stream, gt + 4 * i);
     let (first, second) = (entry(0), entry(2));
     assert!(
         first != 0 && second != 0,
         "fixture: grains 0 and 2 are allocated"
     );
 
-    let mut swapped = bytes.clone();
-    swapped[gt..gt + 4].copy_from_slice(&second.to_le_bytes());
     let path = dir.join("swapped.vmdk");
-    std::fs::write(&path, &swapped).unwrap();
+    std::fs::copy(&stream, &path).unwrap();
+    patch(&path, gt, &second.to_le_bytes());
     let r = VmdkReader::open(&path).unwrap();
     let mut buf = vec![0u8; 512];
     match r.read_at(0, &mut buf) {
@@ -507,30 +497,20 @@ fn a_grain_entry_naming_the_wrong_record_is_refused() {
     }
 }
 
-/// A qemu stream-optimized image of [`stream_source`], and its bytes.
-fn stream_image(dir: &TempDir) -> (Vec<u8>, Vec<u8>) {
+/// [`write_stream_source`]'s raw file in `dir`, and a qemu
+/// stream-optimized image of it beside it: both paths, neither read.
+fn stream_image(dir: &TempDir) -> (PathBuf, PathBuf) {
     let raw = dir.join("src.raw");
-    let data = stream_source();
-    std::fs::write(&raw, &data).unwrap();
+    write_stream_source(&raw);
     let stream = dir.join("stream.vmdk");
-    assert_qemu(&[
-        "convert",
-        "-f",
-        "raw",
-        "-O",
-        "vmdk",
-        "-o",
-        "subformat=streamOptimized",
-        raw.to_str().unwrap(),
-        stream.to_str().unwrap(),
-    ]);
-    (data, std::fs::read(&stream).unwrap())
+    qemu_convert_raw_to_stream(&raw, &stream);
+    (raw, stream)
 }
 
-/// The byte offset of grain-table 0's entry `i`.
-fn grain_entry_at(bytes: &[u8], i: usize) -> usize {
-    let gd = u64::from_le_bytes(bytes[56..64].try_into().unwrap()) as usize * 512;
-    u32::from_le_bytes(bytes[gd..gd + 4].try_into().unwrap()) as usize * 512 + 4 * i
+/// The byte offset of grain-table 0's entry `i` in the image at `path`.
+fn grain_entry_at(path: &Path, i: u64) -> u64 {
+    let gd = u64_at(path, 56) * 512;
+    u64::from(u32_at(path, gd)) * 512 + 4 * i
 }
 
 /// Two entries naming one record: after the first reads correctly, the
@@ -539,16 +519,19 @@ fn grain_entry_at(bytes: &[u8], i: usize) -> usize {
 #[test]
 fn a_record_named_by_two_entries_is_refused_for_the_second_after_the_first_is_read() {
     let dir = TempDir::new("stream-shared");
-    let (data, mut bytes) = stream_image(&dir);
-    let (first, third) = (grain_entry_at(&bytes, 0), grain_entry_at(&bytes, 2));
-    let record: [u8; 4] = bytes[first..first + 4].try_into().unwrap();
-    bytes[third..third + 4].copy_from_slice(&record);
+    let (raw, stream) = stream_image(&dir);
+    let (first, third) = (grain_entry_at(&stream, 0), grain_entry_at(&stream, 2));
+    let record = read_region(&stream, first, 4);
     let path = dir.join("shared.vmdk");
-    std::fs::write(&path, &bytes).unwrap();
+    std::fs::copy(&stream, &path).unwrap();
+    patch(&path, third, &record);
     let r = VmdkReader::open(&path).unwrap();
     let mut buf = vec![0u8; 512];
     r.read_at(0, &mut buf).unwrap();
-    assert!(buf == data[..512], "grain 0 reads its own record");
+    assert!(
+        buf == read_region(&raw, 0, 512),
+        "grain 0 reads its own record"
+    );
     match r.read_at(2 * 65536, &mut buf) {
         Err(img_vmdk::Error::Corrupt(msg)) => assert!(msg.contains("different grain"), "{msg}"),
         other => panic!("grain 2 was served grain 0's cached bytes: {other:?}"),
@@ -561,20 +544,23 @@ fn a_record_named_by_two_entries_is_refused_for_the_second_after_the_first_is_re
 #[test]
 fn a_compressed_record_longer_than_any_grain_stream_is_refused() {
     let dir = TempDir::new("stream-long");
-    let (data, mut bytes) = stream_image(&dir);
-    let entry = grain_entry_at(&bytes, 0);
-    let record = u32::from_le_bytes(bytes[entry..entry + 4].try_into().unwrap()) as usize * 512;
+    let (raw, stream) = stream_image(&dir);
+    let entry = grain_entry_at(&stream, 0);
+    let record = u64::from(u32_at(&stream, entry)) * 512;
     let path = dir.join("long.vmdk");
-    std::fs::write(&path, &bytes).unwrap();
+    std::fs::copy(&stream, &path).unwrap();
     let r = VmdkReader::open(&path).unwrap();
     let mut buf = vec![0u8; 512];
     r.read_at(0, &mut buf).unwrap();
-    assert!(buf == data[..512], "control: the unpatched record reads");
+    assert!(
+        buf == read_region(&raw, 0, 512),
+        "control: the unpatched record reads"
+    );
+    drop(r);
 
     let too_long = 2 * 65536u32;
-    bytes[record + 8..record + 12].copy_from_slice(&too_long.to_le_bytes());
-    bytes.resize(bytes.len() + 4 * 65536, 0);
-    std::fs::write(&path, &bytes).unwrap();
+    patch(&path, record + 8, &too_long.to_le_bytes());
+    common::extend_by(&path, 4 * 65536);
     let r = VmdkReader::open(&path).unwrap();
     match r.read_at(0, &mut buf) {
         Err(img_vmdk::Error::Corrupt(msg)) => assert!(msg.contains("longer than"), "{msg}"),
@@ -588,10 +574,10 @@ fn a_compressed_record_longer_than_any_grain_stream_is_refused() {
 #[test]
 fn a_stream_optimized_grain_past_one_gib_is_refused_at_open() {
     let dir = TempDir::new("stream-grain");
-    let (_, mut bytes) = stream_image(&dir);
+    let (_, stream) = stream_image(&dir);
     let path = dir.join("grain.vmdk");
-    bytes[20..28].copy_from_slice(&0x20_0000u64.to_le_bytes());
-    std::fs::write(&path, &bytes).unwrap();
+    std::fs::copy(&stream, &path).unwrap();
+    patch(&path, 20, &0x20_0000u64.to_le_bytes());
     if let Err(img_vmdk::Error::Corrupt(msg)) = VmdkReader::open(&path) {
         assert!(
             !msg.contains("1 GiB"),
@@ -599,8 +585,7 @@ fn a_stream_optimized_grain_past_one_gib_is_refused_at_open() {
         );
     }
     for sectors in [0x20_0001u64, u64::MAX / 512] {
-        bytes[20..28].copy_from_slice(&sectors.to_le_bytes());
-        std::fs::write(&path, &bytes).unwrap();
+        patch(&path, 20, &sectors.to_le_bytes());
         match VmdkReader::open(&path) {
             Err(img_vmdk::Error::Corrupt(msg)) => assert!(msg.contains("1 GiB"), "{msg}"),
             Err(other) => panic!("{sectors} sectors: refused for the wrong reason: {other}"),
@@ -614,20 +599,25 @@ fn a_stream_optimized_grain_past_one_gib_is_refused_at_open() {
 #[test]
 fn a_stream_optimized_header_under_a_monolithic_sparse_descriptor_is_refused() {
     let dir = TempDir::new("stream-desc");
-    let (_, mut bytes) = stream_image(&dir);
+    let (_, stream) = stream_image(&dir);
+    // The descriptor region, not the image: that is where the text is.
+    let desc_off = u64_at(&stream, 28) * 512;
+    let desc_len = u64_at(&stream, 36) as usize * 512;
+    let mut region = read_region(&stream, desc_off, desc_len);
     let from = b"createType=\"streamOptimized\"";
     let to = b"createType=\"monolithicSparse\"";
-    let at = bytes
+    let at = region
         .windows(from.len())
         .position(|w| w == from)
         .expect("fixture: qemu's descriptor names streamOptimized");
     // One byte longer: shift the rest of the descriptor text along, into
     // the first of the NULs after it.
-    let end = at + bytes[at..].iter().position(|&b| b == 0).unwrap();
-    bytes.copy_within(at + from.len()..end, at + to.len());
-    bytes[at..at + to.len()].copy_from_slice(to);
+    let end = at + region[at..].iter().position(|&b| b == 0).unwrap();
+    region.copy_within(at + from.len()..end, at + to.len());
+    region[at..at + to.len()].copy_from_slice(to);
     let path = dir.join("mislabelled.vmdk");
-    std::fs::write(&path, &bytes).unwrap();
+    std::fs::copy(&stream, &path).unwrap();
+    patch(&path, desc_off, &region);
     match VmdkReader::open(&path) {
         Err(img_vmdk::Error::Corrupt(msg)) => assert!(msg.contains("createType"), "{msg}"),
         Err(other) => panic!("refused for the wrong reason: {other}"),
@@ -710,7 +700,8 @@ fn our_reader_matches_qemu_populated_pattern() {
     let raw = raw_path("pat-src");
     let vmdk = vmdk_path("pat-dst");
 
-    // 300 KiB spans several 64 KiB grains.
+    // 300 KiB spans several 64 KiB grains: small enough to read in one
+    // call, which is the multi-grain span this test is about.
     let data = pattern(300 * 1024);
     std::fs::write(&raw, &data).unwrap();
     qemu_convert_raw_to_vmdk(&raw, &vmdk);
@@ -728,37 +719,34 @@ fn salvage_recovers_qemus_redundant_grains_and_refuses_lost_grains() {
     let raw = raw_path("salvage-source");
     let reference = raw_path("salvage-reference");
     let vmdk = vmdk_path("salvage");
-    std::fs::write(&raw, pattern(4 * GRAIN)).unwrap();
+    write_pattern(&raw, 4 * GRAIN as u64);
     qemu_convert_raw_to_vmdk(&raw, &vmdk);
     qemu_convert_vmdk_to_raw(&vmdk, &reference);
-    let expected = std::fs::read(&reference).unwrap();
 
-    let bytes = std::fs::read(&vmdk).unwrap();
-    let header = img_vmdk::SparseHeader::parse(&bytes).unwrap();
+    let header = img_vmdk::SparseHeader::parse(&read_region(&vmdk, 0, 512)).unwrap();
     assert_eq!(header.grain_size, 128);
     assert!(header.has_redundant_grain_directory());
     let table = |sector: u64| {
-        let offset = (512 * sector) as usize;
-        let table = u32::from_le_bytes(bytes[offset..offset + 4].try_into().unwrap());
+        let table = u32_at(&vmdk, 512 * sector);
         assert_ne!(table, 0);
         u64::from(table) * 512
     };
     let primary = table(header.gd_offset);
     let backup = table(header.rgd_offset);
     let bad = u32::MAX.to_le_bytes();
-    common::patch(&vmdk, primary, &bad);
-    common::patch(&vmdk, primary + 4, &bad);
-    common::patch(&vmdk, backup + 4, &bad);
+    patch(&vmdk, primary, &bad);
+    patch(&vmdk, primary + 4, &bad);
+    patch(&vmdk, backup + 4, &bad);
 
     let source = FileDevice::open(&vmdk).unwrap();
     let disk = VmdkSalvage::new().virtual_disk(&source).unwrap();
     assert_eq!(disk.unknown(), [Extent::new(GRAIN as u64, GRAIN as u64)]);
     let mut recovered = vec![0; GRAIN];
     disk.read_at(0, &mut recovered).unwrap();
-    assert_eq!(recovered, expected[..GRAIN]);
+    assert_eq!(recovered, read_region(&reference, 0, GRAIN));
     assert!(disk.read_at(GRAIN as u64, &mut recovered).is_err());
     disk.read_at((2 * GRAIN) as u64, &mut recovered).unwrap();
-    assert_eq!(recovered, expected[2 * GRAIN..3 * GRAIN]);
+    assert_eq!(recovered, read_region(&reference, 2 * GRAIN as u64, GRAIN));
 }
 
 /// Cross-read (zeroed grain): qemu punches a hole into an image created
@@ -775,8 +763,7 @@ fn our_reader_returns_zeros_for_a_grain_qemu_marked_zeroed() {
     const HOLE_AT: u64 = 1024 * 1024;
     const HOLE_LEN: u64 = 64 * 1024;
 
-    let data = pattern(8 * 1024 * 1024);
-    std::fs::write(&raw, &data).unwrap();
+    write_pattern(&raw, 8 * 1024 * 1024);
     qemu_image_with_a_zeroed_grain(&vmdk, &raw, HOLE_AT, HOLE_LEN);
 
     let r = VmdkReader::open(&vmdk).unwrap();
@@ -791,10 +778,9 @@ fn our_reader_returns_zeros_for_a_grain_qemu_marked_zeroed() {
     // Whole-image agreement, which is what a stacked consumer sees.
     let converted = raw_path("zg-out");
     qemu_convert_vmdk_to_raw(&vmdk, &converted);
-    let theirs = std::fs::read(&converted).unwrap();
-    let mut ours = vec![0u8; theirs.len()];
-    r.read_at(0, &mut ours).unwrap();
-    let first_diff = ours.iter().zip(&theirs).position(|(a, b)| a != b);
+    let first_diff = first_read_difference(&converted, 0, file_len(&converted), |at, buf| {
+        r.read_at(at, buf)
+    });
     assert_eq!(
         first_diff, None,
         "our read disagrees with qemu-img convert at byte {first_diff:?}"
@@ -813,9 +799,9 @@ fn qemu_still_opens_an_image_after_we_write_into_a_zeroed_grain() {
     let vmdk = vmdk_path("zgw");
     const HOLE_AT: u64 = 1024 * 1024;
     const HOLE_LEN: u64 = 64 * 1024;
+    const LEN: u64 = 8 * 1024 * 1024;
 
-    let data = pattern(8 * 1024 * 1024);
-    std::fs::write(&raw, &data).unwrap();
+    write_pattern(&raw, LEN);
     qemu_image_with_a_zeroed_grain(&vmdk, &raw, HOLE_AT, HOLE_LEN);
 
     let payload = vec![0x5Au8; 4096];
@@ -825,24 +811,22 @@ fn qemu_still_opens_an_image_after_we_write_into_a_zeroed_grain() {
     drop(r);
 
     // The image is still a VMDK.
-    assert_eq!(qemu_virtual_size(&vmdk), data.len() as u64);
+    assert_eq!(qemu_virtual_size(&vmdk), LEN);
     qemu_check(&vmdk);
 
     // And qemu sees the bytes we wrote, with the rest of the punched
     // region still zero.
     let out_raw = raw_path("zgw-out");
     qemu_convert_vmdk_to_raw(&vmdk, &out_raw);
-    let out = std::fs::read(&out_raw).unwrap();
-    let at = HOLE_AT as usize;
-    assert_eq!(&out[at..at + payload.len()], &payload[..]);
+    let at = HOLE_AT;
+    let written = payload.len() as u64;
+    assert_eq!(read_region(&out_raw, at, payload.len()), payload);
     assert!(
-        out[at + payload.len()..at + HOLE_LEN as usize]
-            .iter()
-            .all(|&b| b == 0),
+        region_is(&out_raw, at + written, HOLE_LEN - written, 0),
         "the untouched remainder of a zeroed grain must stay zero"
     );
     // The data outside the hole is untouched.
-    assert_eq!(&out[..at], &data[..at]);
+    assert_eq!(first_difference_in(&out_raw, &raw, 0, at), None);
 }
 
 /// Both grain directories of an image, and the grain tables they name.
@@ -864,17 +848,13 @@ struct Directories {
 }
 
 fn read_directories(path: &Path) -> Directories {
-    let image = std::fs::read(path).unwrap();
-    let u32_at = |off: usize| u32::from_le_bytes(image[off..off + 4].try_into().unwrap());
-    let u64_at = |off: usize| u64::from_le_bytes(image[off..off + 8].try_into().unwrap());
-
-    let capacity = u64_at(12);
-    let grain_size = u64_at(20);
-    let num_gtes_per_gt = u32_at(44) as u64;
-    let rgd_offset = u64_at(48);
-    let gd_offset = u64_at(56);
+    let capacity = u64_at(path, 12);
+    let grain_size = u64_at(path, 20);
+    let num_gtes_per_gt = u32_at(path, 44) as u64;
+    let rgd_offset = u64_at(path, 48);
+    let gd_offset = u64_at(path, 56);
     assert!(
-        u32_at(8) & 0x2 != 0 && rgd_offset != 0,
+        u32_at(path, 8) & 0x2 != 0 && rgd_offset != 0,
         "fixture precondition: the image must declare a redundant grain directory"
     );
 
@@ -882,8 +862,8 @@ fn read_directories(path: &Path) -> Directories {
     let sector = 512usize;
 
     let entries_at = |sector_no: usize, count: usize| -> Vec<u32> {
-        let at = sector_no * sector;
-        image[at..at + count * 4]
+        let at = (sector_no * sector) as u64;
+        read_region(path, at, count * 4)
             .chunks_exact(4)
             .map(|e| u32::from_le_bytes(e.try_into().unwrap()))
             .collect()
@@ -972,16 +952,15 @@ fn a_write_keeps_the_redundant_grain_directory_in_step() {
     qemu_check(&ours);
     let raw = raw_path("rgd-ours");
     qemu_convert_vmdk_to_raw(&ours, &raw);
-    let out = std::fs::read(&raw).unwrap();
-    assert_eq!(&out[AT as usize..AT as usize + payload.len()], &payload[..]);
+    assert_eq!(read_region(&raw, AT, payload.len()), payload);
 }
 
 /// Read the `CID=` value out of an image's embedded descriptor.
 fn descriptor_cid(path: &Path) -> String {
-    let image = std::fs::read(path).unwrap();
-    let desc_off = u64::from_le_bytes(image[28..36].try_into().unwrap()) as usize * 512;
-    let desc_len = u64::from_le_bytes(image[36..44].try_into().unwrap()) as usize * 512;
-    let text = String::from_utf8_lossy(&image[desc_off..desc_off + desc_len]);
+    let desc_off = u64_at(path, 28) * 512;
+    let desc_len = u64_at(path, 36) as usize * 512;
+    let region = read_region(path, desc_off, desc_len);
+    let text = String::from_utf8_lossy(&region);
     text.lines()
         .find_map(|l| {
             l.trim()
@@ -1029,8 +1008,7 @@ fn writing_to_an_image_changes_the_content_id_qemu_still_reads() {
     qemu_check(&p);
     let raw = raw_path("cid");
     qemu_convert_vmdk_to_raw(&p, &raw);
-    let out = std::fs::read(&raw).unwrap();
-    assert_eq!(&out[1024 * 1024..1024 * 1024 + 4096], &[0x2Au8; 4096]);
+    assert_eq!(read_region(&raw, 1024 * 1024, 4096), [0x2Au8; 4096]);
 
     // And reopening still works: the region is still valid UTF-8, still
     // parses, and still says monolithicSparse.
@@ -1051,10 +1029,9 @@ fn a_seven_digit_qemu_cid_survives_our_write() {
 
     // Replace the CID line with a seven-digit one, keeping the region's
     // length: shift the rest left one byte and pad with a NUL.
-    let mut image = std::fs::read(&p).unwrap();
-    let desc_off = u64::from_le_bytes(image[28..36].try_into().unwrap()) as usize * 512;
-    let desc_len = u64::from_le_bytes(image[36..44].try_into().unwrap()) as usize * 512;
-    let region = &image[desc_off..desc_off + desc_len];
+    let desc_off = u64_at(&p, 28) * 512;
+    let desc_len = u64_at(&p, 36) as usize * 512;
+    let region = read_region(&p, desc_off, desc_len);
     let text_end = region.iter().position(|&b| b == 0).unwrap_or(region.len());
     let text = std::str::from_utf8(&region[..text_end]).unwrap().to_owned();
     let line_start = text.find("\nCID=").expect("qemu writes a CID line") + 1;
@@ -1062,8 +1039,7 @@ fn a_seven_digit_qemu_cid_survives_our_write() {
     let forced = format!("{}CID=792f8d9{}", &text[..line_start], &text[line_end..]);
     let mut new_region = forced.into_bytes();
     new_region.resize(desc_len, 0);
-    image[desc_off..desc_off + desc_len].copy_from_slice(&new_region);
-    std::fs::write(&p, &image).unwrap();
+    patch(&p, desc_off, &new_region);
     assert_eq!(
         descriptor_cid(&p),
         "792f8d9",
@@ -1081,8 +1057,7 @@ fn a_seven_digit_qemu_cid_survives_our_write() {
         after.len() == 8 && after.chars().all(|c| c.is_ascii_hexdigit()),
         "a CID is eight hex digits on its own line: {after:?}"
     );
-    let image = std::fs::read(&p).unwrap();
-    let region = String::from_utf8_lossy(&image[desc_off..desc_off + desc_len]).into_owned();
+    let region = String::from_utf8_lossy(&read_region(&p, desc_off, desc_len)).into_owned();
     assert!(
         region.lines().any(|l| l == "parentCID=ffffffff"),
         "parentCID must survive the CID rewrite as its own line: {region:?}"
@@ -1093,8 +1068,7 @@ fn a_seven_digit_qemu_cid_survives_our_write() {
     qemu_check(&p);
     let raw = raw_path("cid7");
     qemu_convert_vmdk_to_raw(&p, &raw);
-    let out = std::fs::read(&raw).unwrap();
-    assert_eq!(&out[1024 * 1024..1024 * 1024 + 4096], &[0x3Cu8; 4096]);
+    assert_eq!(read_region(&raw, 1024 * 1024, 4096), [0x3Cu8; 4096]);
     VmdkReader::open(&p).expect("the rewritten descriptor must still parse");
 }
 
@@ -1151,8 +1125,7 @@ fn qemu_extracts_bytes_we_wrote() {
 
     qemu_check(&vmdk);
     qemu_convert_vmdk_to_raw(&vmdk, &raw);
-    let out = std::fs::read(&raw).unwrap();
-    assert_eq!(&out[off as usize..off as usize + payload.len()], payload);
+    assert_eq!(read_region(&raw, off, payload.len()), payload);
 }
 
 /// A qemu image with the redundant-grain-table flag cleared declares no
@@ -1165,21 +1138,20 @@ fn an_undeclared_redundant_directory_is_left_alone_and_qemu_reads_our_write() {
     let raw = raw_path("rgd-undeclared");
     qemu_create(&vmdk, "4M");
 
-    let mut image = std::fs::read(&vmdk).unwrap();
-    let flags = u32::from_le_bytes(image[8..12].try_into().unwrap());
+    let flags = u32_at(&vmdk, 8);
     assert!(
         flags & 0x2 != 0,
         "fixture precondition: qemu declares the redundant directory"
     );
-    image[8..12].copy_from_slice(&(flags & !0x2).to_le_bytes());
-    std::fs::write(&vmdk, &image).unwrap();
-    let rgd = u64::from_le_bytes(image[48..56].try_into().unwrap()) as usize * 512;
-    let gd = u64::from_le_bytes(image[56..64].try_into().unwrap()) as usize * 512;
+    patch(&vmdk, 8, &(flags & !0x2).to_le_bytes());
+    let rgd = u64_at(&vmdk, 48) * 512;
+    let gd = u64_at(&vmdk, 56) * 512;
     assert!(
         rgd != 0 && rgd < gd,
         "fixture precondition: qemu lays the redundant copy first"
     );
-    let residue_before = image[rgd..gd].to_vec();
+    // The redundant directory and its tables: a few sectors of metadata.
+    let residue_before = read_region(&vmdk, rgd, (gd - rgd) as usize);
 
     let payload = b"written-with-no-redundant-directory";
     let off = 1024 * 1024 + 3;
@@ -1188,13 +1160,11 @@ fn an_undeclared_redundant_directory_is_left_alone_and_qemu_reads_our_write() {
     r.flush().unwrap();
     drop(r);
 
-    let image = std::fs::read(&vmdk).unwrap();
     assert!(
-        image[rgd..gd] == residue_before[..],
+        read_region(&vmdk, rgd, (gd - rgd) as usize) == residue_before,
         "the undeclared redundant directory and its tables were written to"
     );
     qemu_check(&vmdk);
     qemu_convert_vmdk_to_raw(&vmdk, &raw);
-    let out = std::fs::read(&raw).unwrap();
-    assert_eq!(&out[off as usize..off as usize + payload.len()], payload);
+    assert_eq!(read_region(&raw, off, payload.len()), payload);
 }

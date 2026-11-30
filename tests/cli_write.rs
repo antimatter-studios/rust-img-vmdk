@@ -12,7 +12,7 @@ use std::io::Write;
 use std::path::Path;
 use std::process::{Command, Output, Stdio};
 
-use common::{TempPath, WriteAt};
+use common::{first_difference, snapshot, TempPath, WriteAt};
 use img_vmdk::header::{HEADER_SIZE, MAGIC};
 
 const TOOL: &str = env!("CARGO_BIN_EXE_rust-img-vmdk");
@@ -84,7 +84,7 @@ fn write_from_file(image: &Path, offset: &str, input: &Path) -> Output {
 #[test]
 fn write_refuses_an_input_past_the_virtual_disk_by_its_length() {
     let image = one_grain_image("past-end");
-    let before = std::fs::read(&image).unwrap();
+    let before = snapshot(&image);
 
     let input = TempPath::new("cli_write_past_end_input");
     std::fs::File::create(&input)
@@ -104,8 +104,9 @@ fn write_refuses_an_input_past_the_virtual_disk_by_its_length() {
         stderr.contains("run past") || (cfg!(not(unix)) && stderr.contains("more than")),
         "refused, but not by its length: {stderr}"
     );
-    assert!(
-        std::fs::read(&image).unwrap() == before,
+    assert_eq!(
+        first_difference(&before, &image),
+        None,
         "the refused write changed the image"
     );
 
@@ -129,7 +130,7 @@ fn write_refuses_an_input_past_the_virtual_disk_by_its_length() {
 #[test]
 fn write_refuses_a_piped_input_past_the_virtual_disk_before_writing() {
     let image = one_grain_image("pipe-past-end");
-    let before = std::fs::read(&image).unwrap();
+    let before = snapshot(&image);
 
     let mut child = img(&[image.to_str().unwrap(), "write", "--offset", "512"])
         .stdin(Stdio::piped())
@@ -138,8 +139,14 @@ fn write_refuses_a_piped_input_past_the_virtual_disk_before_writing() {
         .spawn()
         .unwrap();
     let mut stdin = child.stdin.take().unwrap();
-    // More than fits; the tool may stop reading before all of it is sent.
-    let _ = stdin.write_all(&vec![0xAB; VIRTUAL_SIZE as usize * 2]);
+    // More than fits, sent a grain at a time rather than built whole; the
+    // tool may stop reading before all of it is sent.
+    let grain = [0xABu8; (GRAIN_SIZE * SECTOR) as usize];
+    for _ in 0..2 * VIRTUAL_SIZE / grain.len() as u64 {
+        if stdin.write_all(&grain).is_err() {
+            break;
+        }
+    }
     drop(stdin);
     let out = child.wait_with_output().unwrap();
     let stderr = String::from_utf8_lossy(&out.stderr);
@@ -149,8 +156,9 @@ fn write_refuses_a_piped_input_past_the_virtual_disk_before_writing() {
         "an oversized pipe was accepted: {stderr}"
     );
     assert!(stderr.contains("more than"), "{stderr}");
-    assert!(
-        std::fs::read(&image).unwrap() == before,
+    assert_eq!(
+        first_difference(&before, &image),
+        None,
         "the refused write changed the image"
     );
 }
@@ -160,13 +168,14 @@ fn write_refuses_a_piped_input_past_the_virtual_disk_before_writing() {
 #[test]
 fn write_refuses_the_image_as_its_own_input() {
     let image = one_grain_image("self");
-    let before = std::fs::read(&image).unwrap();
+    let before = snapshot(&image);
     let wrote = write_from_file(&image, "0", &image);
     let stderr = String::from_utf8_lossy(&wrote.stderr);
     assert!(!wrote.status.success(), "an image was written into itself");
     assert!(stderr.contains("is the image being written"), "{stderr}");
-    assert!(
-        std::fs::read(&image).unwrap() == before,
+    assert_eq!(
+        first_difference(&before, &image),
+        None,
         "the refused write changed the image"
     );
 }
