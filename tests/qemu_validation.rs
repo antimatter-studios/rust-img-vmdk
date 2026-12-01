@@ -568,9 +568,9 @@ fn a_compressed_record_longer_than_any_grain_stream_is_refused() {
     }
 }
 
-/// A stream-optimized grain is inflated whole, so a grain size past
-/// qemu's 1 GiB limit is refused at open rather than allocated on a read.
-/// 1 GiB itself still opens.
+/// A stream-optimized grain is inflated from its start to its end by a
+/// read, so a grain size past qemu's 1 GiB limit is refused at open rather
+/// than worked through on a read. 1 GiB itself still opens.
 #[test]
 fn a_stream_optimized_grain_past_one_gib_is_refused_at_open() {
     let dir = TempDir::new("stream-grain");

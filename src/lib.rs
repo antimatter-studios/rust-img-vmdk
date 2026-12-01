@@ -17,6 +17,7 @@
 pub mod capi;
 pub mod descriptor;
 pub mod error;
+mod grain;
 pub mod header;
 pub mod reader;
 pub mod salvage;
