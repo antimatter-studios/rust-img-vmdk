@@ -17,6 +17,7 @@ use fs_core::BlockRead;
 use serde::{Deserialize, Serialize};
 
 use crate::descriptor::{explicitly_standalone, Descriptor};
+use crate::grain::{self, Fault, GrainCache, GrainRecord};
 use crate::header::{SparseHeader, FLAG_REDUNDANT_GRAIN_TABLE, GTE_ZEROED_GRAIN, HEADER_SIZE};
 use crate::reader::{
     deflate_bound, descriptor_agrees_with_header, Extents, MAX_STREAM_OPTIMIZED_GRAIN_SECTORS,
@@ -454,17 +455,20 @@ impl GrainLayout<'_> {
             return None;
         }
         let stored = Extent::new(payload, length);
-        inflate(self.source, stored, self.grain, guest.length).ok()?;
+        let record = record(self.source, stored, self.grain, guest.length).ok()?;
+        grain::read_once(self.source, &record, 0, &mut []).ok()?;
         Some(Mapping::Compressed(stored))
     }
 }
 
-fn inflate(
+/// The record at `stored`, if it can be a grain of `capacity` bytes holding
+/// at least `minimum`.
+fn record(
     source: &dyn BlockRead,
     stored: Extent,
     capacity: u64,
     minimum: u64,
-) -> Result<Vec<u8>, SalvageError> {
+) -> Result<GrainRecord, SalvageError> {
     if minimum > capacity
         || capacity > MAX_STREAM_OPTIMIZED_GRAIN_SECTORS * SECTOR_SIZE
         || stored.length == 0
@@ -473,19 +477,20 @@ fn inflate(
     {
         return Err(SalvageError::Bounds);
     }
-    let mut compressed = vec![0; stored.length as usize];
-    source
-        .read_at(stored.offset, &mut compressed)
-        .map_err(SalvageError::Device)?;
-    let mut grain = vec![0; capacity as usize];
-    let mut decoder = flate2::Decompress::new(true);
-    let status = decoder.decompress(&compressed, &mut grain, flate2::FlushDecompress::Finish);
-    if !matches!(status, Ok(flate2::Status::StreamEnd)) || decoder.total_out() < minimum {
-        return Err(SalvageError::Device(fs_core::Error::Custom(
-            "invalid VMDK zlib grain".into(),
-        )));
+    Ok(GrainRecord {
+        stored,
+        capacity,
+        minimum,
+    })
+}
+
+fn grain_to_fs_error(fault: Fault) -> fs_core::Error {
+    match fault {
+        Fault::Device(error) => error,
+        Fault::Zlib | Fault::Unfinished | Fault::Short | Fault::Changed => {
+            fs_core::Error::Custom("invalid VMDK zlib grain".into())
+        }
     }
-    Ok(grain)
 }
 
 enum Table {
@@ -905,7 +910,7 @@ pub struct VirtualDisk<'a> {
     grain: u64,
     runs: Vec<Run>,
     unknown: Vec<Extent>,
-    inflated: std::sync::Mutex<Option<(Extent, Vec<u8>)>>,
+    inflated: GrainCache<Extent>,
 }
 
 impl VirtualDisk<'_> {
@@ -959,20 +964,20 @@ impl BlockRead for VirtualDisk<'_> {
                 Mapping::Zero => bytes.fill(0),
                 Mapping::Stored(stored) => self.source.read_at(stored.offset + within, bytes)?,
                 Mapping::Compressed(stored) => {
-                    let mut cache = self.inflated.lock().unwrap();
-                    if cache
-                        .as_ref()
-                        .is_none_or(|(previous, _)| *previous != stored)
-                    {
-                        let grain = inflate(self.source, stored, self.grain, run.guest.length)
+                    let served = self
+                        .inflated
+                        .serve(self.source, &stored, within, bytes)
+                        .map_err(grain_to_fs_error)?;
+                    if !served {
+                        let record = record(self.source, stored, self.grain, run.guest.length)
                             .map_err(|error| match error {
                                 SalvageError::Device(error) => error,
                                 other => fs_core::Error::Custom(other.to_string()),
                             })?;
-                        *cache = Some((stored, grain));
+                        self.inflated
+                            .load(self.source, stored, record, within, bytes)
+                            .map_err(grain_to_fs_error)?;
                     }
-                    let (_, grain) = cache.as_ref().unwrap();
-                    bytes.copy_from_slice(&grain[within as usize..within as usize + count]);
                 }
             }
             output = remaining;
@@ -1154,9 +1159,14 @@ impl SalvageAdapter for VmdkSalvage {
         }
         let count = (encoding.length - offset).min(output.len() as u64) as usize;
         if count != 0 {
-            let grain = inflate(source, stored, encoding.decoded, end)?;
-            let start = (encoding.offset + offset) as usize;
-            output[..count].copy_from_slice(&grain[start..start + count]);
+            let record = record(source, stored, encoding.decoded, end)?;
+            grain::read_once(
+                source,
+                &record,
+                encoding.offset + offset,
+                &mut output[..count],
+            )
+            .map_err(|fault| SalvageError::Device(grain_to_fs_error(fault)))?;
         }
         Ok(count)
     }

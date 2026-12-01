@@ -85,7 +85,9 @@
 
 use crate::descriptor::Descriptor;
 use crate::error::{Error, Result};
+use crate::grain::{Fault, GrainCache, GrainRecord};
 use crate::header::{offsets, SparseHeader, GTE_ZEROED_GRAIN, HEADER_SIZE};
+use fs_core::layers::Extent;
 use fs_core::{BlockDevice, BlockRead, FileDevice};
 use std::path::Path;
 use std::sync::{Arc, Mutex, RwLock};
@@ -102,17 +104,13 @@ pub const SECTOR_SIZE: u64 = 512;
 /// sites, where it is indistinguishable from an unrelated 4.
 const GD_GT_ENTRY_SIZE: u64 = 4;
 
-/// A stream-optimized grain, inflated, keyed by its host sector and its
-/// virtual start.
-type InflatedGrain = ((u32, u64), Arc<Vec<u8>>);
-
 pub struct VmdkReader {
-    /// The stream-optimized grain inflated last, by its host sector and
-    /// its virtual start (#48).
+    /// The stream-optimized grain read last, by its host sector and its
+    /// virtual start (#48).
     ///
     /// A caller reading in pieces smaller than a grain would otherwise
-    /// inflate the same 64 KiB again for every piece.
-    inflated: Mutex<Option<InflatedGrain>>,
+    /// inflate it again for every piece.
+    inflated: GrainCache<(u32, u64)>,
     /// Backing device, as the read half. All host-offset reads go
     /// through here.
     ///
@@ -395,16 +393,15 @@ impl VmdkReader {
         // A STREAM-OPTIMIZED IMAGE IS NOT WRITTEN (#48). It is append-only
         // by construction: a rewritten grain compresses to a different
         // length and does not fit where the old one was.
-        // A COMPRESSED GRAIN IS INFLATED WHOLE, into a buffer of the size
-        // the header declares, so that size is bounded before any read.
-        // qemu refuses more than 0x200000 sectors (1 GiB) per grain for
-        // every VMDK ("Invalid granularity"); a stream-optimized image
-        // past it is refused here the same way, rather than by a failed
-        // allocation on the first read.
+        // A COMPRESSED GRAIN IS INFLATED FROM ITS START TO ITS END before
+        // any of it is served, so the size the header declares bounds the
+        // work of one read. qemu refuses more than 0x200000 sectors (1 GiB)
+        // per grain for every VMDK ("Invalid granularity"); a
+        // stream-optimized image past it is refused here the same way.
         if header.is_stream_optimized() && header.grain_size > MAX_STREAM_OPTIMIZED_GRAIN_SECTORS {
             return Err(Error::Corrupt(
                 "a stream-optimized grain larger than 1 GiB, which qemu refuses as an invalid \
-                 granularity and which would be inflated into one buffer",
+                 granularity",
             ));
         }
         if writable.is_some() && header.is_stream_optimized() {
@@ -677,7 +674,7 @@ impl VmdkReader {
             content_id_bumped: Mutex::new(false),
             unclean_marked: Mutex::new(false),
             writes_in_flight: RwLock::new(()),
-            inflated: Mutex::new(None),
+            inflated: GrainCache::default(),
         })
     }
 
@@ -805,10 +802,12 @@ impl VmdkReader {
                     if let Some(pending) = run.take() {
                         self.read_run(buf, pending)?;
                     }
-                    let grain = self.inflated_grain(grain_sector, cursor - in_grain)?;
-                    let from = in_grain as usize;
-                    buf[written..written + chunk_len]
-                        .copy_from_slice(&grain[from..from + chunk_len]);
+                    self.read_compressed(
+                        grain_sector,
+                        cursor - in_grain,
+                        in_grain,
+                        &mut buf[written..written + chunk_len],
+                    )?;
                 }
                 GrainState::At(grain_sector) => {
                     let host_off =
@@ -881,8 +880,8 @@ impl VmdkReader {
         }
     }
 
-    /// A stream-optimized grain, inflated: the whole grain, whose virtual
-    /// start is `virtual_start`.
+    /// Fill `out` from byte `in_grain` of the stream-optimized grain whose
+    /// virtual start is `virtual_start`.
     ///
     /// At the grain's host sector is a marker -- the grain's virtual LBA
     /// in sectors (u64) and the compressed length (u32) -- then that many
@@ -896,11 +895,20 @@ impl VmdkReader {
     /// a record that two table entries name was checked against only the
     /// first of them, and the second must fail the marker check rather
     /// than be served the first one's bytes.
-    fn inflated_grain(&self, grain_sector: u32, virtual_start: u64) -> Result<Arc<Vec<u8>>> {
-        if let Some((key, grain)) = self.inflated.lock().unwrap().as_ref() {
-            if *key == (grain_sector, virtual_start) {
-                return Ok(grain.clone());
-            }
+    fn read_compressed(
+        &self,
+        grain_sector: u32,
+        virtual_start: u64,
+        in_grain: u64,
+        out: &mut [u8],
+    ) -> Result<()> {
+        let key = (grain_sector, virtual_start);
+        if self
+            .inflated
+            .serve(&*self.dev, &key, in_grain, out)
+            .map_err(grain_to_vmdk_error)?
+        {
+            return Ok(());
         }
         const MARKER: u64 = 12;
         let at = self.grain_host_offset(grain_sector, 0, MARKER)?;
@@ -923,36 +931,21 @@ impl VmdkReader {
         // No zlib stream of one grain is longer than zlib's own
         // `deflateBound` for it (the bound for any compression settings),
         // so a longer record is corrupt -- and is refused before its
-        // image-controlled length becomes an allocation.
+        // image-controlled length is read.
         if size > deflate_bound(grain_bytes) {
             return Err(Error::Corrupt(
                 "a compressed grain's record is longer than any zlib stream of one grain",
             ));
         }
         let payload_at = self.grain_host_offset(grain_sector, MARKER, size)?;
-        let mut compressed = vec![0u8; size as usize];
-        self.dev_read(payload_at, &mut compressed)?;
-
-        let expected = grain_bytes.min(self.virtual_size - virtual_start) as usize;
-        let mut grain = vec![0u8; grain_bytes as usize];
-        let mut inflate = flate2::Decompress::new(true);
-        let status = inflate
-            .decompress(&compressed, &mut grain, flate2::FlushDecompress::Finish)
-            .map_err(|_| Error::Corrupt("a compressed grain is not a valid zlib stream"))?;
-        if status != flate2::Status::StreamEnd {
-            return Err(Error::Corrupt(
-                "a compressed grain inflates past one grain, or its stream is truncated",
-            ));
-        }
-        let produced = inflate.total_out() as usize;
-        if produced < expected {
-            return Err(Error::Corrupt(
-                "a compressed grain inflates to less than one grain",
-            ));
-        }
-        let grain = Arc::new(grain);
-        *self.inflated.lock().unwrap() = Some(((grain_sector, virtual_start), grain.clone()));
-        Ok(grain)
+        let record = GrainRecord {
+            stored: Extent::new(payload_at, size),
+            capacity: grain_bytes,
+            minimum: grain_bytes.min(self.virtual_size - virtual_start),
+        };
+        self.inflated
+            .load(&*self.dev, key, record, in_grain, out)
+            .map_err(grain_to_vmdk_error)
     }
 
     /// The host byte offset of `len` bytes at `in_grain` inside the
@@ -1659,6 +1652,18 @@ pub(crate) fn descriptor_agrees_with_header(
 /// The largest grain, in sectors, a stream-optimized image may declare:
 /// qemu's limit for any VMDK, 1 GiB.
 pub(crate) const MAX_STREAM_OPTIMIZED_GRAIN_SECTORS: u64 = 0x20_0000;
+
+fn grain_to_vmdk_error(fault: Fault) -> Error {
+    match fault {
+        Fault::Device(e) => fs_core_to_vmdk_error(e),
+        Fault::Zlib => Error::Corrupt("a compressed grain is not a valid zlib stream"),
+        Fault::Unfinished => {
+            Error::Corrupt("a compressed grain inflates past one grain, or its stream is truncated")
+        }
+        Fault::Short => Error::Corrupt("a compressed grain inflates to less than one grain"),
+        Fault::Changed => Error::Corrupt("a compressed grain changed after it was checked"),
+    }
+}
 
 /// zlib's conservative `deflateBound`: no zlib stream of `len` bytes is
 /// longer, whatever the compression settings. Saturating, because
