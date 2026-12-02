@@ -19,8 +19,10 @@ use img_vmdk::header::{HEADER_SIZE, MAGIC};
 use img_vmdk::{Error, VmdkReader};
 use std::fs::File;
 use std::io::{Seek, SeekFrom, Write};
+use std::sync::Arc;
 
 mod common;
+use common::unsynced::Unsynced;
 use common::{patch, TempPath};
 
 const SECTOR: u64 = 512;
@@ -760,13 +762,21 @@ fn exercise(path: &std::path::Path, rng_seed: u64) -> bool {
     }
     // The write path allocates grain tables and grains from header fields
     // (#37 was write-only), so it is exercised on its own.
-    if let Ok(w) = VmdkReader::open_rw(path) {
+    let dev = Arc::new(Unsynced::open(path).expect("open the image"));
+    if let Ok(w) = VmdkReader::open_rw_on_device(dev.clone()) {
         let size = w.virtual_size();
         let data = vec![0x5Au8; 512];
         for off in [0, rng.below(size.max(1)), size.saturating_sub(512)] {
             let _ = w.write_at(off, &data);
         }
-        let _ = w.flush();
+        if w.flush().is_ok() {
+            assert!(dev.asked() > 0, "a flush asked for no save");
+            assert_eq!(dev.unsaved(), 0, "a flush left changes no save follows");
+            assert!(
+                !dev.closed_early(),
+                "the image was marked closed before its data was saved"
+            );
+        }
     }
     opened
 }

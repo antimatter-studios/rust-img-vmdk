@@ -16,6 +16,8 @@
 
 #![allow(dead_code)]
 
+pub mod unsynced;
+
 use std::path::{Path, PathBuf};
 
 /// A temp file path that removes itself, panic or not.
