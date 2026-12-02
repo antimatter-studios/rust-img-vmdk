@@ -772,6 +772,10 @@ fn exercise(path: &std::path::Path, rng_seed: u64) -> bool {
         if w.flush().is_ok() {
             assert!(dev.asked() > 0, "a flush asked for no save");
             assert_eq!(dev.unsaved(), 0, "a flush left changes no save follows");
+            assert!(
+                !dev.closed_early(),
+                "the image was marked closed before its data was saved"
+            );
         }
     }
     opened

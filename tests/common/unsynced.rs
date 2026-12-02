@@ -6,12 +6,16 @@
 // TEMPORARY COPY: remove when rust-fs-core has released test_support::Unsynced.
 
 use fs_core::{BlockDevice, BlockRead, FileDevice, Result};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+
+/// `uncleanShutdown` in the sparse extent header.
+const UNCLEAN_SHUTDOWN: u64 = 72;
 
 pub struct Unsynced {
     inner: FileDevice,
     unsaved: AtomicU64,
     asked: AtomicU64,
+    closed_early: AtomicBool,
 }
 
 impl Unsynced {
@@ -20,12 +24,18 @@ impl Unsynced {
             inner: FileDevice::open_rw(path)?,
             unsaved: AtomicU64::new(0),
             asked: AtomicU64::new(0),
+            closed_early: AtomicBool::new(false),
         })
     }
 
     /// Changes no save was asked for since.
     pub fn unsaved(&self) -> u64 {
         self.unsaved.load(Ordering::SeqCst)
+    }
+
+    /// The image was marked closed cleanly with a change before it not saved.
+    pub fn closed_early(&self) -> bool {
+        self.closed_early.load(Ordering::SeqCst)
     }
 
     /// Saves the reader asked for.
@@ -46,6 +56,10 @@ impl BlockRead for Unsynced {
 impl BlockDevice for Unsynced {
     fn write_at(&self, offset: u64, buf: &[u8]) -> Result<()> {
         self.inner.write_at(offset, buf)?;
+        let closes = offset == UNCLEAN_SHUTDOWN && buf == [0];
+        if closes && self.unsaved() > 0 {
+            self.closed_early.store(true, Ordering::SeqCst);
+        }
         self.unsaved.fetch_add(1, Ordering::SeqCst);
         Ok(())
     }
