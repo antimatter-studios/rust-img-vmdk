@@ -21,7 +21,7 @@ use std::fs::File;
 use std::io::{Seek, SeekFrom, Write};
 use std::sync::Arc;
 
-mod common;
+use crate::common;
 use common::unsynced::Unsynced;
 use common::{patch, TempPath};
 

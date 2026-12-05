@@ -22,7 +22,7 @@ use std::sync::Arc;
 use img_vmdk::header::{offsets, FLAG_ZEROED_GRAIN, GTE_ZEROED_GRAIN, HEADER_SIZE, MAGIC};
 use img_vmdk::VmdkReader;
 
-mod common;
+use crate::common;
 use common::{patch, TempPath, WriteAt};
 
 /// Self-deleting, so a panicking assertion leaves nothing behind.
