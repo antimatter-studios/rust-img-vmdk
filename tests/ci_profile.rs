@@ -37,15 +37,9 @@
 //!
 //! # Why this is an integration test and not a module under `src/`
 //!
-//! Cargo discovers `tests/*.rs` on its own, so there is no declaration
-//! anywhere that can be deleted to switch this off, and `Cargo.toml`
-//! sets no `autotests = false`. A guard living as a file under `src/`
-//! behind a `#[cfg(test)] mod` line has no such protection: lose the
-//! one line and the file stays, compiles into nothing, and asserts
-//! nothing, with no lint to say so. That happened once already on a
-//! sibling repository's version of this fix -- a `git reset --hard`
-//! took the `mod` line, the suite went green, and seven assertions
-//! silently ceased to exist.
+//! The workflow guards run as part of the combined integration target,
+//! and `every_test_file_is_compiled` in `tests/main.rs` fails if a
+//! `tests/*.rs` file stops being compiled into any test program.
 //!
 //! The runtime probe in `src/lib.rs` is the deliberate exception, and
 //! is inline in `lib.rs` for the same reason: it must be part of the

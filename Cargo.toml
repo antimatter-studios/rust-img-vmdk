@@ -2,6 +2,8 @@
 name = "rust-img-vmdk"
 version = "0.5.1"
 edition = "2021"
+# tests/main.rs holds the integration suites in one program (rust-fs-core#544).
+autotests = false
 license = "MIT"
 description = "Pure-Rust VMDK (VMware Virtual Machine Disk) read+write driver. Monolithic sparse variant, BlockDevice-backed. Exposes a Rust API and a C ABI."
 repository = "https://github.com/antimatter-studios/rust-img-vmdk"
@@ -119,6 +121,20 @@ toml = "1.1.5"
 # which names both halves, `--features qemu-validation --test
 # qemu_validation` -- is unaffected. See #116.
 [[test]]
+name = "main"
+path = "tests/main.rs"
+
+# The static-library task invokes this contract check on its own.
+[[test]]
+name = "header_names_the_built_library"
+path = "tests/header_names_the_built_library.rs"
+
+# The replay installs a process-wide panic hook and exits on a hung decoder.
+[[test]]
+name = "fuzz_decoders"
+path = "tests/fuzz_decoders.rs"
+
+[[test]]
 name = "qemu_validation"
 path = "tests/qemu_validation.rs"
 required-features = ["qemu-validation"]
@@ -145,6 +161,6 @@ required-features = ["cli"]
 [patch.crates-io]
 rust-fs-core = { git = "https://github.com/antimatter-studios/rust-fs-core", rev = "b81193d2ea2691f18f01ddec697466332493d03f" }
 
-# Keep test assertions and overflow checks, without per-executable debug info.
+# Keep test assertions and overflow checks, with line tables for backtraces.
 [profile.test]
-debug = false
+debug = "line-tables-only"

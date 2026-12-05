@@ -22,7 +22,7 @@ use img_vmdk::header::{
 };
 use img_vmdk::VmdkReader;
 
-mod common;
+use crate::common;
 use common::{first_difference, patch, snapshot, TempPath, WriteAt};
 
 /// Self-deleting, so a panicking assertion leaves nothing behind.

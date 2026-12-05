@@ -8,7 +8,7 @@ use img_vmdk::header::offsets;
 use img_vmdk::salvage::VmdkSalvage;
 use img_vmdk::VmdkReader;
 
-mod common;
+use crate::common;
 use common::{TempPath, WriteAt};
 
 const SECTOR: usize = 512;
