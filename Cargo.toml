@@ -161,6 +161,6 @@ required-features = ["cli"]
 [patch.crates-io]
 rust-fs-core = { git = "https://github.com/antimatter-studios/rust-fs-core", rev = "b81193d2ea2691f18f01ddec697466332493d03f" }
 
-# Keep test assertions and overflow checks, with line tables for backtraces.
+# Keep test assertions and overflow checks, without per-executable debug info.
 [profile.test]
-debug = "line-tables-only"
+debug = false
