@@ -9,6 +9,22 @@ pull request; a release gathers them into a section here.
 
 ## [Unreleased]
 
+## [0.6.0] — 2026-12-12
+
+### Added
+
+- Recover a read-only virtual disk from a damaged sparse VMDK using surviving descriptor and grain-map evidence. Unresolved ranges are reported and return read errors.
+
+### Changed
+
+- Builds against the published rust-fs-core 0.5.2 from crates.io instead of a git revision of it.
+
+### Fixed
+
+- Reading or salvaging a stream-optimized image no longer holds a whole compressed grain and its whole record in memory, which for a 1 GiB grain took about 2 GiB. Records are read and inflated 64 KiB at a time, only a grain of up to 4 MiB is kept inflated, and the same grains are refused, damage past the bytes asked for included.
+- A grain larger than 4 MiB is now inflated again as far as each read needs: reading forward goes on from where the last read stopped, and reading backward within it starts the grain again.
+- Piped writes are staged in a private temporary file before image writes begin. The command still refuses oversized input before it writes, and it streams the validated payload in fixed-size chunks. The staging volume needs free space for the pipe data.
+
 ## [0.5.1] — 2026-10-11
 
 ### Added
@@ -545,7 +561,8 @@ pull request; a release gathers them into a section here.
 
 - `am-fs-core` dependency moves to 0.2.
 
-[Unreleased]: https://github.com/antimatter-studios/rust-img-vmdk/compare/v0.5.1...HEAD
+[Unreleased]: https://github.com/antimatter-studios/rust-img-vmdk/compare/v0.6.0...HEAD
+[0.6.0]: https://github.com/antimatter-studios/rust-img-vmdk/compare/v0.5.1...v0.6.0
 [0.5.1]: https://github.com/antimatter-studios/rust-img-vmdk/compare/v0.5.0...v0.5.1
 [0.5.0]: https://github.com/antimatter-studios/rust-img-vmdk/compare/v0.4.1...v0.5.0
 [0.4.1]: https://github.com/antimatter-studios/rust-img-vmdk/compare/v0.4.0...v0.4.1
