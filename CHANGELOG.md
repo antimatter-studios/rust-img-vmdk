@@ -9,6 +9,12 @@ pull request; a release gathers them into a section here.
 
 ## [Unreleased]
 
+## [0.7.0] — 2026-12-16
+
+### Changed
+
+- Breaking: the public block-device API now uses `rust-fs-core` 0.7.1, so VMDK shares one core version with the drivers on the 0.7 series and the next release is a breaking release.
+
 ## [0.6.0] — 2026-12-12
 
 ### Added
@@ -561,7 +567,8 @@ pull request; a release gathers them into a section here.
 
 - `am-fs-core` dependency moves to 0.2.
 
-[Unreleased]: https://github.com/antimatter-studios/rust-img-vmdk/compare/v0.6.0...HEAD
+[Unreleased]: https://github.com/antimatter-studios/rust-img-vmdk/compare/v0.7.0...HEAD
+[0.7.0]: https://github.com/antimatter-studios/rust-img-vmdk/compare/v0.6.0...v0.7.0
 [0.6.0]: https://github.com/antimatter-studios/rust-img-vmdk/compare/v0.5.1...v0.6.0
 [0.5.1]: https://github.com/antimatter-studios/rust-img-vmdk/compare/v0.5.0...v0.5.1
 [0.5.0]: https://github.com/antimatter-studios/rust-img-vmdk/compare/v0.4.1...v0.5.0
