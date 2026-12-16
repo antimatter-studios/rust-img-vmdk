@@ -72,7 +72,8 @@ tempfile = { version = "3", optional = true }
 # held. Cargo.lock now names the one this repository was tested with. To
 # build against an unreleased core, override it locally with
 # `[patch.crates-io]` in an uncommitted .cargo/config.toml; see AGENTS.md.
-rust-fs-core = { version = "0.5.2", features = ["layers"] }
+# The C ABI uses core's device handles and error state in every build.
+rust-fs-core = { version = "0.7.1", features = ["ffi", "layers"] }
 serde = { version = "1", features = ["derive"] }
 # The command-line tool's argument parser, behind the `cli` feature (see the
 # `rust-img-vmdk` target above). No derive: the builder API keeps the tool's
