@@ -1,3 +1,3 @@
 ### Changed
 
-- Updated the public block-device dependency to `rust-fs-core` 0.7.1, so VMDK can share one core version with drivers on the 0.7 series.
+- Breaking: the public block-device API now uses `rust-fs-core` 0.7.1, so VMDK shares one core version with the drivers on the 0.7 series and the next release is a breaking release.
