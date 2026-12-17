@@ -8,6 +8,7 @@ mod ci_profile;
 mod common;
 mod corruption;
 mod feature_gated_targets;
+mod ffi_is_opt_in;
 mod release_attestation;
 mod salvage;
 mod synthetic;
