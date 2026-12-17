@@ -121,7 +121,17 @@ jobs:
         # `--features cli` so the command-line tool (the `rust-img-vmdk`
         # target, which requires it) is built, tested and linted on every
         # leg, not only in the `cli` job below.
-        run: cargo build --locked --all-targets --features cli
+        run: cargo build --locked --all-targets --features cli,ffi
+      - name: the built library defines every function its headers declare
+        # `ffi` is opt-in (#191): a staticlib built without it has no C entry
+        # points, and only the archive itself can show that. The core header
+        # is the one in the rust-fs-core release Cargo.lock resolves, read
+        # from its registry source, not the sibling checkout's.
+        if: runner.os == 'Linux'
+        working-directory: rust-img-vmdk
+        run: |
+          core_h="$(dirname "$(cargo metadata --locked --format-version 1 | jq -r '.packages[] | select(.name == "rust-fs-core") | .manifest_path')")/include/fs_core.h"
+          bash scripts/check-c-abi-symbols.sh target/debug/libimg_vmdk.a include/img_vmdk.h "$core_h"
       - name: test
         working-directory: rust-img-vmdk
         # QUIET BY DEFAULT: the whole run goes to tmp/logs/debug.log and is
@@ -165,7 +175,7 @@ jobs:
         # and the default shell on windows-latest is PowerShell.
         shell: bash
         run: |
-          bash ../rust-fs-core/scripts/tier.sh "test (debug)" debug 400 27000 -- cargo test --locked --all-targets --features cli
+          bash ../rust-fs-core/scripts/tier.sh "test (debug)" debug 400 27000 -- cargo test --locked --all-targets --features cli,ffi
           bash ../rust-fs-core/scripts/test-floor.sh debug 225
         env:
           EXPECT_OVERFLOW_CHECKS: "1"
@@ -183,7 +193,7 @@ jobs:
           retention-days: 7
       - name: clippy
         working-directory: rust-img-vmdk
-        run: cargo clippy --locked --all-targets --features cli -- -D warnings
+        run: cargo clippy --locked --all-targets --features cli,ffi -- -D warnings
 
   # THE PROFILE THAT SHIPS IS NOT THE PROFILE THE TESTS RUN IN.
   #
@@ -229,7 +239,7 @@ jobs:
         # exactly what the budgeted run executes, so that run compiles
         # nothing. `every_budgeted_cargo_test_is_built_before_its_budget_starts`
         # in tests/ci_profile.rs keeps this step here.
-        run: cargo test --locked --release --all-targets --features cli --no-run
+        run: cargo test --locked --release --all-targets --features cli,ffi --no-run
       - name: test --release
         working-directory: rust-img-vmdk
         # ITS OWN TIER AND ITS OWN NUMBER. This is a different run selection
@@ -247,7 +257,7 @@ jobs:
         # pipes, so the status on the floor line is the suite's own.
         shell: bash
         run: |
-          bash ../rust-fs-core/scripts/tier.sh "test (release)" release 460 28000 -- cargo test --locked --release --all-targets --features cli
+          bash ../rust-fs-core/scripts/tier.sh "test (release)" release 460 28000 -- cargo test --locked --release --all-targets --features cli,ffi
           bash ../rust-fs-core/scripts/test-floor.sh release 225
       - name: keep the tier log
         if: always()
