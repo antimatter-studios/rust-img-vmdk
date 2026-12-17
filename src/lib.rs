@@ -14,6 +14,7 @@
 
 #![deny(unsafe_op_in_unsafe_fn)]
 
+#[cfg(feature = "ffi")]
 pub mod capi;
 pub mod descriptor;
 pub mod error;

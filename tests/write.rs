@@ -1161,6 +1161,7 @@ fn open_rw_on_device_refuses_readonly_inner() {
 /// `fs_core_last_error_message()` is the whole channel. That message
 /// said "image was opened read-only", naming an object the caller never
 /// opened, when the cause is the caller's own input device. See #85.
+#[cfg(feature = "ffi")]
 #[test]
 fn the_c_rw_open_on_a_readonly_device_names_the_device() {
     let path = tmp_path("ro_inner_capi");
