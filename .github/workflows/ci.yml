@@ -43,7 +43,7 @@ jobs:
         uses: actions/checkout@v4
         with:
           repository: antimatter-studios/rust-fs-core
-          ref: b81193d2ea2691f18f01ddec697466332493d03f
+          ref: 9ef5c0d03ce862a874ccbfc6b28306d3255df0ba
           path: rust-fs-core
       - name: Classify the change
         id: c
@@ -107,7 +107,7 @@ jobs:
           # that answers `--version` the way tier.sh requires. #121 made
           # allocation ask for the room with set_len, so the library pin moved
           # to the number the tooling already needed (#123).
-          ref: b81193d2ea2691f18f01ddec697466332493d03f
+          ref: 9ef5c0d03ce862a874ccbfc6b28306d3255df0ba
           path: rust-fs-core
       - uses: dtolnay/rust-toolchain@stable
         with:
@@ -131,7 +131,7 @@ jobs:
         working-directory: rust-img-vmdk
         run: |
           core_h="$(dirname "$(cargo metadata --locked --format-version 1 | jq -r '.packages[] | select(.name == "rust-fs-core") | .manifest_path')")/include/fs_core.h"
-          bash scripts/check-c-abi-symbols.sh target/debug/libimg_vmdk.a include/img_vmdk.h "$core_h"
+          bash ../rust-fs-core/scripts/check-c-abi-symbols.sh target/debug/libimg_vmdk.a include/img_vmdk.h "$core_h"
       - name: test
         working-directory: rust-img-vmdk
         # QUIET BY DEFAULT: the whole run goes to tmp/logs/debug.log and is
@@ -224,7 +224,7 @@ jobs:
           repository: antimatter-studios/rust-fs-core
           # One checkout, the library AND the output-budget wrapper. See the
           # `test` job above for why it used to be two.
-          ref: b81193d2ea2691f18f01ddec697466332493d03f
+          ref: 9ef5c0d03ce862a874ccbfc6b28306d3255df0ba
           path: rust-fs-core
       - uses: dtolnay/rust-toolchain@stable
         with:
@@ -282,7 +282,7 @@ jobs:
       - uses: actions/checkout@v4
         with:
           repository: antimatter-studios/rust-fs-core
-          ref: b81193d2ea2691f18f01ddec697466332493d03f
+          ref: 9ef5c0d03ce862a874ccbfc6b28306d3255df0ba
           path: rust-fs-core
       - uses: dtolnay/rust-toolchain@stable
         with:
@@ -362,7 +362,7 @@ jobs:
           repository: antimatter-studios/rust-fs-core
           # One checkout, the library AND the output-budget wrapper. See the
           # `test` job above for why it used to be two.
-          ref: b81193d2ea2691f18f01ddec697466332493d03f
+          ref: 9ef5c0d03ce862a874ccbfc6b28306d3255df0ba
           path: rust-fs-core
       - name: install qemu-utils
         run: sudo apt-get update && sudo apt-get install -y --no-install-recommends qemu-utils
@@ -455,7 +455,7 @@ jobs:
           repository: antimatter-studios/rust-fs-core
           # One checkout, the library AND the output-budget wrapper. See the
           # `test` job above for why it used to be two.
-          ref: b81193d2ea2691f18f01ddec697466332493d03f
+          ref: 9ef5c0d03ce862a874ccbfc6b28306d3255df0ba
           path: rust-fs-core
       - name: install qemu-utils, jq and man
         run: sudo apt-get update && sudo apt-get install -y --no-install-recommends qemu-utils jq man-db
@@ -601,7 +601,7 @@ jobs:
       - uses: actions/checkout@v4
         with:
           repository: antimatter-studios/rust-fs-core
-          ref: b81193d2ea2691f18f01ddec697466332493d03f
+          ref: 9ef5c0d03ce862a874ccbfc6b28306d3255df0ba
           path: rust-fs-core
       - uses: dtolnay/rust-toolchain@stable
         with:
