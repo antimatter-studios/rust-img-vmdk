@@ -19,9 +19,7 @@ not_implemented() {
 
 not_implemented "resize" img.vmdk disk.vmdk resize 16M
 not_implemented "set" img.vmdk disk.vmdk set backing base.vmdk
-not_implemented "create" img.vmdk new.vmdk create 8M
 same "no refused verb changed the image" disk.vmdk before.vmdk
-check "the refused create made no file" test ! -e new.vmdk
 
 # The layouts qemu-img makes that this library refuses at open. Each file
 # a user is handed is a text descriptor naming its extents.

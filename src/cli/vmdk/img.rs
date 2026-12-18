@@ -18,7 +18,7 @@ use std::ffi::OsString;
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 
-use clap::{value_parser, Arg, ArgMatches, Command as Cmd};
+use clap::{value_parser, Arg, ArgAction, ArgMatches, Command as Cmd};
 use img_vmdk::VmdkReader;
 
 use fs_core::cli::{CliError, Json, Outcome, Tool};
@@ -119,11 +119,25 @@ fn command() -> Cmd {
         )
         .subcommand(
             Cmd::new("create")
-                .about("Create a new, empty image (not implemented)")
-                .arg(Arg::new("size").value_name("SIZE").required(true))
+                .about("Create a new, empty monolithicSparse image")
+                .arg(
+                    Arg::new("size")
+                        .value_name("SIZE")
+                        .required(true)
+                        .value_parser(super::size::parse),
+                )
+                .arg(
+                    Arg::new("force")
+                        .long("force")
+                        .action(ArgAction::SetTrue)
+                        .help("Replace IMAGE if it already exists"),
+                )
                 .after_help(
-                    "Examples:\n  img.vmdk new.vmdk create 64M\n\n\
-                     Answers `not implemented` (exit 3): the library has no image creator.",
+                    "Examples:\n  img.vmdk new.vmdk create 64M\n  \
+                     img.vmdk disk.vmdk create 20G --force\n\n\
+                     Creates a monolithicSparse image with 64 KiB grains and no allocated \
+                     grains; a size that is not a whole sector is rounded up, as qemu-img \
+                     rounds it. An existing file is not replaced without --force.",
                 ),
         )
         .subcommand(
@@ -197,9 +211,11 @@ fn run(matches: &ArgMatches) -> Result<Outcome, CliError> {
             *sub.get_one::<u64>("offset")
                 .expect("clap requires the offset"),
         ),
-        "create" => Err(CliError::not_implemented(
-            "create: this library has no VMDK image creator",
-        )),
+        "create" => create(
+            image,
+            *sub.get_one::<u64>("size").expect("clap requires the size"),
+            sub.get_flag("force"),
+        ),
         "set" => Err(CliError::not_implemented(
             "set: this library changes no VMDK descriptor field",
         )),
@@ -381,6 +397,41 @@ fn read(
         }
     }
     Ok(Outcome::done())
+}
+
+/// Create a new, empty monolithicSparse image at `image` and report it.
+fn create(image: &Path, size: u64, force: bool) -> Result<Outcome, CliError> {
+    if size == 0 {
+        return Err(CliError::usage("SIZE 0 is not a positive byte count"));
+    }
+    let existed = image.exists();
+    if existed && !force {
+        return Err(CliError::failed(format!(
+            "{} already exists; pass --force to replace it",
+            image.display()
+        )));
+    }
+    let r = match VmdkReader::create(image, size) {
+        Ok(r) => r,
+        Err(e) => {
+            // Nothing half made is left behind where there was nothing.
+            if !existed {
+                let _ = std::fs::remove_file(image);
+            }
+            return Err(vmdk_error(image, e));
+        }
+    };
+    let created = r.virtual_size();
+    let mut text = format!(
+        "created VMDK monolithicSparse: {created} bytes virtual at {}",
+        image.display()
+    );
+    if created != size {
+        text.push_str(&format!(
+            " (asked for {size}; rounded up to a whole sector)"
+        ));
+    }
+    Ok(Outcome::report(envelope(&r)).with_text(text))
 }
 
 /// Stage nonseekable input before writing to the destination. An

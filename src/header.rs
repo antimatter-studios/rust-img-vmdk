@@ -321,6 +321,37 @@ impl SparseHeader {
     pub fn is_stream_optimized(&self) -> bool {
         self.compress_algorithm == COMPRESSION_DEFLATE
     }
+
+    /// Encode the header into its 512-byte on-disk form.
+    pub fn encode(&self) -> [u8; HEADER_SIZE] {
+        let mut b = [0u8; HEADER_SIZE];
+        b[offsets::MAGIC..offsets::MAGIC + 4].copy_from_slice(&MAGIC.to_le_bytes());
+        b[offsets::VERSION..offsets::VERSION + 4].copy_from_slice(&self.version.to_le_bytes());
+        b[offsets::FLAGS..offsets::FLAGS + 4].copy_from_slice(&self.flags.to_le_bytes());
+        b[offsets::CAPACITY..offsets::CAPACITY + 8].copy_from_slice(&self.capacity.to_le_bytes());
+        b[offsets::GRAIN_SIZE..offsets::GRAIN_SIZE + 8]
+            .copy_from_slice(&self.grain_size.to_le_bytes());
+        b[offsets::DESCRIPTOR_OFFSET..offsets::DESCRIPTOR_OFFSET + 8]
+            .copy_from_slice(&self.descriptor_offset.to_le_bytes());
+        b[offsets::DESCRIPTOR_SIZE..offsets::DESCRIPTOR_SIZE + 8]
+            .copy_from_slice(&self.descriptor_size.to_le_bytes());
+        b[offsets::NUM_GTES_PER_GT..offsets::NUM_GTES_PER_GT + 4]
+            .copy_from_slice(&self.num_gtes_per_gt.to_le_bytes());
+        b[offsets::RGD_OFFSET..offsets::RGD_OFFSET + 8]
+            .copy_from_slice(&self.rgd_offset.to_le_bytes());
+        b[offsets::GD_OFFSET..offsets::GD_OFFSET + 8]
+            .copy_from_slice(&self.gd_offset.to_le_bytes());
+        b[offsets::OVER_HEAD..offsets::OVER_HEAD + 8]
+            .copy_from_slice(&self.over_head.to_le_bytes());
+        b[offsets::UNCLEAN_SHUTDOWN] = self.unclean_shutdown;
+        b[offsets::UNCLEAN_SHUTDOWN + 1] = b'\n';
+        b[offsets::UNCLEAN_SHUTDOWN + 2] = b' ';
+        b[offsets::UNCLEAN_SHUTDOWN + 3] = b'\r';
+        b[offsets::UNCLEAN_SHUTDOWN + 4] = b'\n';
+        b[offsets::COMPRESS_ALGORITHM..offsets::COMPRESS_ALGORITHM + 2]
+            .copy_from_slice(&self.compress_algorithm.to_le_bytes());
+        b
+    }
 }
 
 fn read_u16(b: &[u8], off: usize) -> u16 {

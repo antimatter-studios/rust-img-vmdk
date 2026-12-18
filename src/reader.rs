@@ -104,6 +104,19 @@ pub const SECTOR_SIZE: u64 = 512;
 /// sites, where it is indistinguishable from an unrelated 4.
 const GD_GT_ENTRY_SIZE: u64 = 4;
 
+/// The grain size, in sectors, of an image [`VmdkReader::create`] writes:
+/// 128 sectors = 64 KiB, qemu-img's default.
+const CREATE_GRAIN_SIZE_SECTORS: u64 = 128;
+/// The grain-table entries per grain table a created image declares:
+/// qemu-img's 512.
+const CREATE_NUM_GTES_PER_GT: u32 = 512;
+/// The embedded descriptor's offset and reserved size, in sectors, in a
+/// created image: qemu-img reserves twenty sectors at sector 1.
+const CREATE_DESCRIPTOR_OFFSET: u64 = 1;
+const CREATE_DESCRIPTOR_SECTORS: u64 = 20;
+/// Sectors occupied by one grain table: 512 u32 entries = 2048 bytes.
+const GT_SECTORS: u64 = (CREATE_NUM_GTES_PER_GT as u64 * GD_GT_ENTRY_SIZE) / SECTOR_SIZE;
+
 pub struct VmdkReader {
     /// The stream-optimized grain read last, by its host sector and its
     /// virtual start (#48).
@@ -337,6 +350,148 @@ impl VmdkReader {
         let dev = FileDevice::open_rw(path.as_ref()).map_err(fs_core_to_vmdk_error)?;
         let dev: Arc<dyn BlockDevice> = Arc::new(dev);
         Self::open_inner(dev.clone(), Some(dev))
+    }
+
+    /// Create a new, empty monolithicSparse image at `path` and open it
+    /// read-write.
+    ///
+    /// The layout is the one `qemu-img create -f vmdk` writes: a 512-byte
+    /// header at sector 0, the embedded descriptor at sector 1, a redundant
+    /// grain directory followed by its grain tables, the primary directory
+    /// followed by its grain tables, and `over_head` rounded up to the
+    /// 64 KiB grain size. Every grain is unallocated, so reading the image
+    /// yields zeros. A size that is not a whole sector is rounded up, as
+    /// `qemu-img` rounds it; a zero size is refused.
+    pub fn create<P: AsRef<Path>>(path: P, virtual_size_bytes: u64) -> Result<Self> {
+        if virtual_size_bytes == 0 {
+            return Err(Error::Corrupt("create: virtual_size must be positive"));
+        }
+        let path = path.as_ref();
+        let capacity = virtual_size_bytes.div_ceil(SECTOR_SIZE);
+        capacity
+            .checked_mul(SECTOR_SIZE)
+            .ok_or(Error::Corrupt("create: virtual_size overflow"))?;
+        let grains_total = capacity.div_ceil(CREATE_GRAIN_SIZE_SECTORS);
+        let gt_count = grains_total.div_ceil(u64::from(CREATE_NUM_GTES_PER_GT));
+        let gd_bytes = gt_count
+            .checked_mul(4)
+            .ok_or(Error::Corrupt("create: grain directory too large"))?;
+        let gd_sectors = gd_bytes.div_ceil(SECTOR_SIZE);
+        let desc_end = CREATE_DESCRIPTOR_OFFSET
+            .checked_add(CREATE_DESCRIPTOR_SECTORS)
+            .ok_or(Error::Corrupt("create: descriptor offset overflow"))?;
+        let rgd_offset = desc_end;
+        let rgt_start = rgd_offset
+            .checked_add(gd_sectors)
+            .ok_or(Error::Corrupt("create: grain table offset overflow"))?;
+        let rgt_sectors = gt_count
+            .checked_mul(GT_SECTORS)
+            .ok_or(Error::Corrupt("create: grain tables too large"))?;
+        let gd_offset = rgt_start
+            .checked_add(rgt_sectors)
+            .ok_or(Error::Corrupt("create: grain directory offset overflow"))?;
+        let pgt_start = gd_offset
+            .checked_add(gd_sectors)
+            .ok_or(Error::Corrupt("create: grain table offset overflow"))?;
+        let metadata_end = pgt_start
+            .checked_add(rgt_sectors)
+            .ok_or(Error::Corrupt("create: metadata too large"))?;
+        let over_head = metadata_end
+            .div_ceil(CREATE_GRAIN_SIZE_SECTORS)
+            .checked_mul(CREATE_GRAIN_SIZE_SECTORS)
+            .ok_or(Error::Corrupt("create: overhead overflow"))?;
+        let file_len = over_head
+            .checked_mul(SECTOR_SIZE)
+            .ok_or(Error::Corrupt("create: image length overflow"))?;
+        if metadata_end > u64::from(u32::MAX) {
+            return Err(Error::Corrupt(
+                "create: grain tables past the 32-bit sector limit",
+            ));
+        }
+        let file_name = path
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_else(|| "disk.vmdk".to_string());
+        if file_name.contains('"') || file_name.contains('\n') {
+            return Err(Error::Corrupt(
+                "create: the image name cannot be quoted in the VMDK descriptor",
+            ));
+        }
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos() as u64)
+            .unwrap_or(0);
+        let mut cid = (nanos as u32) ^ ((nanos >> 32) as u32) ^ std::process::id();
+        if cid == 0 || cid == u32::MAX {
+            cid = 1;
+        }
+        let cylinders = (capacity / (16 * 63)).max(1);
+        let descriptor = format!(
+            "# Disk DescriptorFile\n\
+             version=1\n\
+             CID={cid:08x}\n\
+             parentCID=ffffffff\n\
+             createType=\"monolithicSparse\"\n\
+             \n\
+             # Extent description\n\
+             RW {capacity} SPARSE \"{file_name}\"\n\
+             \n\
+             # The Disk Data Base\n\
+             #DDB\n\
+             \n\
+             ddb.virtualHWVersion = \"4\"\n\
+             ddb.geometry.cylinders = \"{cylinders}\"\n\
+             ddb.geometry.heads = \"16\"\n\
+             ddb.geometry.sectors = \"63\"\n\
+             ddb.adapterType = \"ide\"\n\
+             ddb.toolsVersion = \"2147483647\"\n"
+        );
+        let desc_capacity = CREATE_DESCRIPTOR_SECTORS * SECTOR_SIZE;
+        if descriptor.len() as u64 > desc_capacity {
+            return Err(Error::Corrupt("create: descriptor exceeds its region"));
+        }
+        let header = SparseHeader {
+            version: 1,
+            flags: 0x3,
+            capacity,
+            grain_size: CREATE_GRAIN_SIZE_SECTORS,
+            descriptor_offset: CREATE_DESCRIPTOR_OFFSET,
+            descriptor_size: CREATE_DESCRIPTOR_SECTORS,
+            num_gtes_per_gt: CREATE_NUM_GTES_PER_GT,
+            rgd_offset,
+            gd_offset,
+            over_head,
+            unclean_shutdown: 0,
+            compress_algorithm: 0,
+        }
+        .encode();
+        let mut rgd = vec![0u8; gd_bytes as usize];
+        let mut gd = vec![0u8; gd_bytes as usize];
+        for i in 0..gt_count {
+            let rgt = (rgt_start + i * GT_SECTORS) as u32;
+            let pgt = (pgt_start + i * GT_SECTORS) as u32;
+            let at = (i * 4) as usize;
+            rgd[at..at + 4].copy_from_slice(&rgt.to_le_bytes());
+            gd[at..at + 4].copy_from_slice(&pgt.to_le_bytes());
+        }
+        let mut file = std::fs::File::create(path)?;
+        file.set_len(file_len)?;
+        let write_at = |file: &mut std::fs::File, at: u64, bytes: &[u8]| -> std::io::Result<()> {
+            use std::io::{Seek, SeekFrom, Write};
+            file.seek(SeekFrom::Start(at))?;
+            file.write_all(bytes)
+        };
+        write_at(&mut file, 0, &header)?;
+        write_at(
+            &mut file,
+            CREATE_DESCRIPTOR_OFFSET * SECTOR_SIZE,
+            descriptor.as_bytes(),
+        )?;
+        write_at(&mut file, rgd_offset * SECTOR_SIZE, &rgd)?;
+        write_at(&mut file, gd_offset * SECTOR_SIZE, &gd)?;
+        file.sync_all()?;
+        drop(file);
+        Self::open_rw(path)
     }
 
     /// Open read-only on top of an arbitrary [`BlockRead`]. Used when
