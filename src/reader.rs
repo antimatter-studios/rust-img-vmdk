@@ -403,7 +403,7 @@ impl VmdkReader {
         let file_len = over_head
             .checked_mul(SECTOR_SIZE)
             .ok_or(Error::Corrupt("create: image length overflow"))?;
-        if pgt_start > u64::from(u32::MAX) {
+        if metadata_end > u64::from(u32::MAX) {
             return Err(Error::Corrupt(
                 "create: grain tables past the 32-bit sector limit",
             ));
@@ -487,7 +487,7 @@ impl VmdkReader {
             CREATE_DESCRIPTOR_OFFSET * SECTOR_SIZE,
             descriptor.as_bytes(),
         )?;
-        write_at(&mut file, rgt_start * SECTOR_SIZE, &rgd)?;
+        write_at(&mut file, rgd_offset * SECTOR_SIZE, &rgd)?;
         write_at(&mut file, gd_offset * SECTOR_SIZE, &gd)?;
         file.sync_all()?;
         drop(file);
