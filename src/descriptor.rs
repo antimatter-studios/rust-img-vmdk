@@ -162,17 +162,40 @@ fn parse_kv(line: &str, key: &str) -> Option<String> {
 }
 
 /// Parse `RW 2048 SPARSE "image.vmdk"` style line.
+///
+/// The filename is either a quoted string, which may contain spaces, or
+/// one unquoted token. A flat extent's trailing start sector follows the
+/// closing quote and is ignored.
 pub(crate) fn parse_extent(line: &str) -> Option<Extent> {
-    let mut parts = line.split_whitespace();
-    let access = parts.next()?;
+    fn token<'a>(rest: &mut &'a str) -> Option<&'a str> {
+        *rest = rest.trim_start();
+        if rest.is_empty() {
+            return None;
+        }
+        let end = rest.find(char::is_whitespace).unwrap_or(rest.len());
+        let (tok, tail) = rest.split_at(end);
+        *rest = tail;
+        Some(tok)
+    }
+    let mut rest = line.trim_start();
+    let access = token(&mut rest)?;
     if !matches!(access, "RW" | "RDONLY" | "NOACCESS") {
         return None;
     }
-    let sectors_s = parts.next()?;
-    let kind = parts.next()?;
-    let filename_raw = parts.next()?;
+    let sectors_s = token(&mut rest)?;
+    let kind = token(&mut rest)?;
     let sectors: u64 = sectors_s.parse().ok()?;
-    let filename = filename_raw.trim_matches('"').to_string();
+    rest = rest.trim_start();
+    let filename = if let Some(quoted) = rest.strip_prefix('"') {
+        let end = quoted.find('"')?;
+        quoted[..end].to_string()
+    } else {
+        let end = rest.find(char::is_whitespace).unwrap_or(rest.len());
+        rest[..end].to_string()
+    };
+    if filename.is_empty() {
+        return None;
+    }
     Some(Extent {
         access: access.to_string(),
         sectors,
