@@ -162,17 +162,40 @@ fn parse_kv(line: &str, key: &str) -> Option<String> {
 }
 
 /// Parse `RW 2048 SPARSE "image.vmdk"` style line.
+///
+/// The filename is either a quoted string, which may contain spaces, or
+/// one unquoted token. A flat extent's trailing start sector follows the
+/// closing quote and is ignored.
 pub(crate) fn parse_extent(line: &str) -> Option<Extent> {
-    let mut parts = line.split_whitespace();
-    let access = parts.next()?;
+    fn token<'a>(rest: &mut &'a str) -> Option<&'a str> {
+        *rest = rest.trim_start();
+        if rest.is_empty() {
+            return None;
+        }
+        let end = rest.find(char::is_whitespace).unwrap_or(rest.len());
+        let (tok, tail) = rest.split_at(end);
+        *rest = tail;
+        Some(tok)
+    }
+    let mut rest = line.trim_start();
+    let access = token(&mut rest)?;
     if !matches!(access, "RW" | "RDONLY" | "NOACCESS") {
         return None;
     }
-    let sectors_s = parts.next()?;
-    let kind = parts.next()?;
-    let filename_raw = parts.next()?;
+    let sectors_s = token(&mut rest)?;
+    let kind = token(&mut rest)?;
     let sectors: u64 = sectors_s.parse().ok()?;
-    let filename = filename_raw.trim_matches('"').to_string();
+    rest = rest.trim_start();
+    let filename = if let Some(quoted) = rest.strip_prefix('"') {
+        let end = quoted.find('"')?;
+        quoted[..end].to_string()
+    } else {
+        let end = rest.find(char::is_whitespace).unwrap_or(rest.len());
+        rest[..end].to_string()
+    };
+    if filename.is_empty() {
+        return None;
+    }
     Some(Extent {
         access: access.to_string(),
         sectors,
@@ -346,6 +369,22 @@ mod tests {
                 .unwrap_or_else(|e| panic!("parentCID={cid} must parse, got {e:?}"));
             assert_eq!(d.extents.len(), 1);
         }
+    }
+
+    /// A quoted extent filename can contain spaces; it is the whole
+    /// quoted string, not its first whitespace-separated token.
+    #[test]
+    fn quoted_extent_filenames_keep_their_spaces() {
+        let sparse = Descriptor::parse(
+            "createType=\"monolithicSparse\"\nRW 2048 SPARSE \"with space.vmdk\"\n",
+        )
+        .unwrap();
+        assert_eq!(sparse.extents[0].filename, "with space.vmdk");
+
+        let flat =
+            Descriptor::parse("createType=\"monolithicSparse\"\nRW 2048 FLAT \"my disk.vmdk\" 0\n")
+                .unwrap();
+        assert_eq!(flat.extents[0].filename, "my disk.vmdk");
     }
 
     #[test]
