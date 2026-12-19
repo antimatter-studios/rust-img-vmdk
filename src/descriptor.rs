@@ -348,6 +348,22 @@ mod tests {
         }
     }
 
+    /// A quoted extent filename can contain spaces; it is the whole
+    /// quoted string, not its first whitespace-separated token.
+    #[test]
+    fn quoted_extent_filenames_keep_their_spaces() {
+        let sparse = Descriptor::parse(
+            "createType=\"monolithicSparse\"\nRW 2048 SPARSE \"with space.vmdk\"\n",
+        )
+        .unwrap();
+        assert_eq!(sparse.extents[0].filename, "with space.vmdk");
+
+        let flat =
+            Descriptor::parse("createType=\"monolithicSparse\"\nRW 2048 FLAT \"my disk.vmdk\" 0\n")
+                .unwrap();
+        assert_eq!(flat.extents[0].filename, "my disk.vmdk");
+    }
+
     #[test]
     fn empty_parent_file_name_hint_is_not_a_parent() {
         let text = "createType=\"monolithicSparse\"\n\

@@ -705,3 +705,14 @@ fn contiguous_grains_are_read_in_one_device_read() {
         "three host runs should be three device reads"
     );
 }
+
+/// `VmdkReader::create` writes a quoted extent filename; a path whose
+/// file name has a space reads back whole, not truncated at the space.
+#[test]
+fn create_and_open_preserve_a_quoted_extent_filename_with_spaces() {
+    let path =
+        TempPath(std::env::temp_dir().join(format!("vmdk space {}.vmdk", std::process::id())));
+    let r = VmdkReader::create(&path, 8 * 1024 * 1024).unwrap();
+    let want = path.file_name().unwrap().to_string_lossy().into_owned();
+    assert_eq!(r.descriptor().extents[0].filename, want);
+}
