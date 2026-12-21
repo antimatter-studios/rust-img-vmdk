@@ -20,6 +20,9 @@ pub enum Error {
     /// `write_at` called on an image opened read-only, or on top of a
     /// non-writable backing device.
     ReadOnly,
+    /// A shrink over allocated grains in the removed tail, refused
+    /// rather than discarding data.
+    ShrinkWouldDiscard,
 }
 
 impl fmt::Display for Error {
@@ -39,6 +42,11 @@ impl fmt::Display for Error {
                 f,
                 "not writable: the image was opened read-only, or its backing device \
                  does not accept writes"
+            ),
+            Error::ShrinkWouldDiscard => write!(
+                f,
+                "resize: the removed tail contains allocated grains; shrinking would \
+                 discard them"
             ),
         }
     }
