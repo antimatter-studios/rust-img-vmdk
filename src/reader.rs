@@ -1670,6 +1670,23 @@ impl VmdkReader {
         Ok(())
     }
 
+    /// Set or clear the image's `uncleanShutdown` byte.
+    ///
+    /// Changes only that one byte in the header and flushes it; the
+    /// descriptor's content identifier, the grain directories and the
+    /// grains are left alone. Refused on an image opened read-only.
+    pub fn set_dirty(&self, dirty: bool) -> Result<()> {
+        if !self.is_writable() {
+            return Err(Error::ReadOnly);
+        }
+        let _quiesced = self.writes_in_flight.write().unwrap();
+        let mut marked = self.unclean_marked.lock().unwrap();
+        self.dev_write(offsets::UNCLEAN_SHUTDOWN as u64, &[u8::from(dirty)])?;
+        self.dev_flush()?;
+        *marked = dirty;
+        Ok(())
+    }
+
     /// Record that the image is being modified: bump the descriptor's
     /// content identifier if this session has not yet, and raise
     /// `uncleanShutdown` if it is not already up.
