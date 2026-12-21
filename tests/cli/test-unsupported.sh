@@ -17,7 +17,6 @@ not_implemented() {
         '.error | startswith("not implemented")' "$SANDBOX/error.json"
 }
 
-not_implemented "resize" img.vmdk disk.vmdk resize 16M
 not_implemented "set" img.vmdk disk.vmdk set backing base.vmdk
 same "no refused verb changed the image" disk.vmdk before.vmdk
 
@@ -33,8 +32,8 @@ for layout in monolithicFlat twoGbMaxExtentSparse twoGbMaxExtentFlat; do
 done
 
 # --text turns the error into a line for a person, with the same status.
-img.vmdk disk.vmdk resize 16M --text 2>resize.txt
-check "resize --text exits 3" test $? -eq 3
-check "resize --text says not implemented" grep -q 'img.vmdk: not implemented' resize.txt
+img.vmdk disk.vmdk set backing base.vmdk --text 2>set.txt
+check "set --text exits 3" test $? -eq 3
+check "set --text says not implemented" grep -q 'img.vmdk: not implemented' set.txt
 
 finish
