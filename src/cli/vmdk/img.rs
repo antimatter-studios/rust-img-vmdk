@@ -153,11 +153,22 @@ fn command() -> Cmd {
         )
         .subcommand(
             Cmd::new("resize")
-                .about("Grow or shrink the virtual disk (not implemented)")
-                .arg(Arg::new("size").value_name("SIZE").required(true))
+                .about("Grow or shrink the virtual disk")
+                .arg(
+                    Arg::new("size")
+                        .value_name("SIZE")
+                        .required(true)
+                        .value_parser(super::size::parse),
+                )
                 .after_help(
-                    "Examples:\n  img.vmdk disk.vmdk resize 20G\n\n\
-                     Answers `not implemented` (exit 3): the library has no resize.",
+                    "Examples:\n  img.vmdk disk.vmdk resize 20G\n  \
+                     img.vmdk disk.vmdk resize 4M\n\n\
+                     The size is rounded up to a whole 512-byte sector, as create \
+                     and qemu-img round it. Growing past the old grain directory \
+                     allocates the additional grain tables and directory entries, in \
+                     the redundant copies too. Shrinking over an allocated grain in \
+                     the removed tail is refused without changing the image, and the \
+                     descriptor extent is rewritten inside its declared region.",
                 ),
         )
         .after_help(
@@ -219,9 +230,10 @@ fn run(matches: &ArgMatches) -> Result<Outcome, CliError> {
         "set" => Err(CliError::not_implemented(
             "set: this library changes no VMDK descriptor field",
         )),
-        "resize" => Err(CliError::not_implemented(
-            "resize: this library cannot resize a VMDK image",
-        )),
+        "resize" => resize(
+            image,
+            *sub.get_one::<u64>("size").expect("clap requires the size"),
+        ),
         other => unreachable!("clap knows no verb {other}"),
     }
 }
@@ -427,6 +439,32 @@ fn create(image: &Path, size: u64, force: bool) -> Result<Outcome, CliError> {
         image.display()
     );
     if created != size {
+        text.push_str(&format!(
+            " (asked for {size}; rounded up to a whole sector)"
+        ));
+    }
+    Ok(Outcome::report(envelope(&r)).with_text(text))
+}
+
+/// Grow or shrink an existing monolithicSparse image and report it.
+fn resize(image: &Path, size: u64) -> Result<Outcome, CliError> {
+    if size == 0 {
+        return Err(CliError::usage("SIZE 0 is not a positive byte count"));
+    }
+    if size.div_ceil(512).checked_mul(512).is_none() {
+        return Err(CliError::usage(
+            "SIZE cannot be represented after rounding to a whole sector",
+        ));
+    }
+    let r = VmdkReader::open_rw(image).map_err(|e| vmdk_error(image, e))?;
+    r.resize(size).map_err(|e| vmdk_error(image, e))?;
+    r.flush().map_err(|e| vmdk_error(image, e))?;
+    let resized = r.virtual_size();
+    let mut text = format!(
+        "resized VMDK monolithicSparse: {resized} bytes virtual at {}",
+        image.display()
+    );
+    if resized != size {
         text.push_str(&format!(
             " (asked for {size}; rounded up to a whole sector)"
         ));

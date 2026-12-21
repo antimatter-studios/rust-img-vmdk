@@ -135,7 +135,7 @@ pub struct VmdkReader {
     /// `OwnedSlice` are all `BlockRead`, and the first of those is the
     /// instrument this family measures drivers with.
     dev: Arc<dyn BlockRead>,
-    header: SparseHeader,
+    header: RwLock<&'static SparseHeader>,
     /// The descriptor this image carries, as parsed at open.
     ///
     /// Held rather than dropped. It is the only place the create type and
@@ -148,7 +148,7 @@ pub struct VmdkReader {
     /// The parent linkage (`parentCID`, `parentFileNameHint`) is **not**
     /// retained: [`Descriptor::parse`] reads it only to refuse an image
     /// that declares a parent, so every descriptor held here has none.
-    descriptor: Descriptor,
+    descriptor: RwLock<&'static Descriptor>,
     /// Cached primary grain directory (one u32 per grain table). Always
     /// small — `ceil(capacity / (grain_size * num_gtes_per_gt))` entries.
     /// Mutex-wrapped because the writer mutates entries in place when
@@ -169,7 +169,7 @@ pub struct VmdkReader {
     /// keeps sequential reads cheap without holding all GTs resident.
     gt_cache: Mutex<GtCache>,
     /// Virtual disk size in bytes (`capacity * 512`).
-    virtual_size: u64,
+    virtual_size: RwLock<u64>,
     /// The same device again, present only when the image was opened
     /// for writing.
     ///
@@ -211,7 +211,7 @@ pub struct VmdkReader {
     /// the descriptor, the grain directory and — when one is live — the
     /// redundant directory. No grain may overlap it, and no grain table
     /// may either.
-    fixed_metadata: Extents,
+    fixed_metadata: RwLock<Extents>,
     /// Every grain table a live directory names, primary and redundant,
     /// plus every table this session allocates.
     ///
@@ -809,21 +809,21 @@ impl VmdkReader {
 
         Ok(Self {
             dev,
-            header,
-            descriptor,
+            header: RwLock::new(Box::leak(Box::new(header))),
+            descriptor: RwLock::new(Box::leak(Box::new(descriptor))),
             gd: Mutex::new(gd),
             rgd: redundant_gd,
             gt_cache: Mutex::new(GtCache {
                 loaded: None,
                 entries: Vec::new(),
             }),
-            virtual_size,
+            virtual_size: RwLock::new(virtual_size),
             writable,
             alloc_cursor: Mutex::new(alloc_cursor),
             allocation: Mutex::new(()),
             redundant_merged: Mutex::new(std::collections::HashSet::new()),
             first_grain_byte,
-            fixed_metadata,
+            fixed_metadata: RwLock::new(fixed_metadata),
             grain_tables: RwLock::new(grain_tables),
             descriptor_extent: (desc_byte_off, desc_byte_len),
             content_id_bumped: Mutex::new(false),
@@ -833,8 +833,307 @@ impl VmdkReader {
         })
     }
 
+    /// Read the entries of one grain table, bounds-checked against the
+    /// device and the fixed metadata.
+    fn read_gt_entries(&self, gt_sector: u32) -> Result<Vec<u32>> {
+        let entries_per_gt = self.header.read().unwrap().num_gtes_per_gt as usize;
+        let len = (entries_per_gt as u64) * GD_GT_ENTRY_SIZE;
+        let off = (gt_sector as u64) * SECTOR_SIZE;
+        let end = off
+            .checked_add(len)
+            .ok_or(Error::Corrupt("grain table extends past EOF"))?;
+        if end > self.file_extent() {
+            return Err(Error::Corrupt("grain table extends past EOF"));
+        }
+        if self.fixed_metadata.read().unwrap().overlaps(off, end) {
+            return Err(Error::Corrupt("grain table overlaps the image's metadata"));
+        }
+        let mut bytes = vec![0u8; len as usize];
+        self.dev_read(off, &mut bytes)?;
+        let mut entries = Vec::with_capacity(entries_per_gt);
+        for chunk in bytes.chunks_exact(4) {
+            entries.push(u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]));
+        }
+        Ok(entries)
+    }
+
+    /// Refuse a shrink whose removed tail holds any allocated grain in either
+    /// copy of the grain tables.
+    fn check_removed_tail(&self, first_grain: u64, old_grains: u64) -> Result<()> {
+        let entries_per_gt = u64::from(self.header.read().unwrap().num_gtes_per_gt);
+        let gd = self.gd.lock().unwrap().clone();
+        let rgd = self.rgd.as_ref().map(|m| m.lock().unwrap().clone());
+        let first_gt = (first_grain / entries_per_gt) as usize;
+        let last_gt = old_grains.div_ceil(entries_per_gt) as usize;
+        for gt_idx in first_gt..last_gt {
+            let gt_start = gt_idx as u64 * entries_per_gt;
+            let gte_from = first_grain.saturating_sub(gt_start) as usize;
+            let gte_to = old_grains.min(gt_start + entries_per_gt) as usize - gt_start as usize;
+            if let Some(&sector) = gd.get(gt_idx) {
+                if sector != 0 {
+                    let entries = self.read_gt_entries(sector)?;
+                    for &entry in &entries[gte_from..gte_to] {
+                        if matches!(self.grain_state(entry), GrainState::At(_)) {
+                            return Err(Error::Corrupt("resize: the removed tail contains allocated grains; shrinking would discard them"));
+                        }
+                    }
+                }
+            }
+            if let Some(entries_dir) = &rgd {
+                if let Some(&sector) = entries_dir.get(gt_idx) {
+                    if sector != 0 {
+                        let entries = self.read_gt_entries(sector)?;
+                        for &entry in &entries[gte_from..gte_to] {
+                            if matches!(self.grain_state(entry), GrainState::At(_)) {
+                                return Err(Error::Corrupt("resize: the removed tail contains allocated grains; shrinking would discard them"));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Rewrite the embedded descriptor with the extent's sector count, inside
+    /// the region `descriptor_size` declares.
+    fn rewrite_descriptor(&self, capacity: u64) -> Result<()> {
+        let (off, len) = self.descriptor_extent;
+        let mut bytes = vec![0u8; len as usize];
+        self.dev_read(off, &mut bytes)?;
+        let end = bytes.iter().position(|&b| b == 0).unwrap_or(bytes.len());
+        let text = std::str::from_utf8(&bytes[..end])
+            .map_err(|_| Error::Corrupt("descriptor not UTF-8"))?;
+        let mut out = String::new();
+        let mut replaced = false;
+        for line in text.lines() {
+            let trimmed = line.trim();
+            if !replaced {
+                if let Some(extent) = crate::descriptor::parse_extent(trimmed) {
+                    out.push_str(&format!(
+                        "{} {} {} \"{}\"\n",
+                        extent.access, capacity, extent.kind, extent.filename
+                    ));
+                    replaced = true;
+                    continue;
+                }
+            }
+            out.push_str(line);
+            out.push('\n');
+        }
+        if !replaced {
+            return Err(Error::Corrupt("resize: descriptor names no extent"));
+        }
+        if out.len() as u64 > len {
+            return Err(Error::Corrupt("resize: descriptor exceeds its region"));
+        }
+        let mut padded = vec![0u8; len as usize];
+        padded[..out.len()].copy_from_slice(out.as_bytes());
+        self.dev_write(off, &padded)?;
+        self.dev_flush()?;
+        let mut descriptor = (**self.descriptor.read().unwrap()).clone();
+        if let Some(extent) = descriptor.extents.first_mut() {
+            extent.sectors = capacity;
+        }
+        *self.descriptor.write().unwrap() = Box::leak(Box::new(descriptor));
+        Ok(())
+    }
+
+    /// Grow or shrink the virtual disk to `virtual_size_bytes`, rounded up to
+    /// a whole 512-byte sector as `create` and `qemu-img` round it.
+    ///
+    /// Growing past the old grain directory's coverage allocates the extra
+    /// grain tables (primary and redundant) and a larger directory at the
+    /// device tail, writes the redundant directory first, and only then points
+    /// the header at them. Shrinking refuses any removed grain that is
+    /// allocated in either table copy, and otherwise clears zeroed-grain
+    /// markers in the removed tail. The descriptor and header capacity are
+    /// rewritten inside the same `uncleanShutdown` mark a write raises; call
+    /// [`VmdkReader::flush`] for a clean close.
+    pub fn resize(&self, virtual_size_bytes: u64) -> Result<()> {
+        if !self.is_writable() {
+            return Err(Error::ReadOnly);
+        }
+        if virtual_size_bytes == 0 {
+            return Err(Error::Corrupt("resize: virtual_size must be positive"));
+        }
+        let new_capacity = virtual_size_bytes.div_ceil(SECTOR_SIZE);
+        let new_virtual_size = new_capacity
+            .checked_mul(SECTOR_SIZE)
+            .ok_or(Error::Corrupt("resize: virtual_size overflow"))?;
+        let _quiesced = self.writes_in_flight.write().unwrap();
+        let _serialised = self.allocation.lock().unwrap();
+
+        let old_header: SparseHeader = (**self.header.read().unwrap()).clone();
+        let old_capacity = old_header.capacity;
+        if new_capacity == old_capacity {
+            return Ok(());
+        }
+        let grain_size = old_header.grain_size;
+        let entries_per_gt = u64::from(old_header.num_gtes_per_gt);
+        let grains_per_gt = grain_size
+            .checked_mul(entries_per_gt)
+            .ok_or(Error::Corrupt("resize: grain table coverage overflow"))?;
+        let new_gt_count_u64 = new_capacity.div_ceil(grains_per_gt);
+        if new_gt_count_u64 > u32::MAX as u64 {
+            return Err(Error::Corrupt("resize: grain directory too large"));
+        }
+        let new_gt_count = new_gt_count_u64 as usize;
+        let old_gt_count = self.gd.lock().unwrap().len();
+        let gt_sectors = self.grain_table_sectors();
+        let gd_sectors = (new_gt_count_u64 * GD_GT_ENTRY_SIZE).div_ceil(SECTOR_SIZE);
+        let has_redundant = old_header.has_redundant_grain_directory();
+        if new_gt_count > old_gt_count {
+            let added = (new_gt_count - old_gt_count) as u64;
+            let copies = if has_redundant { 2u64 } else { 1 };
+            let tables = added
+                .checked_mul(gt_sectors)
+                .and_then(|n| n.checked_mul(copies))
+                .ok_or(Error::Corrupt("resize: metadata too large"))?;
+            let dirs = gd_sectors
+                .checked_mul(copies)
+                .ok_or(Error::Corrupt("resize: grain directory too large"))?;
+            let extra = tables
+                .checked_add(dirs)
+                .ok_or(Error::Corrupt("resize: metadata too large"))?;
+            let start = *self.alloc_cursor.lock().unwrap();
+            if start.checked_add(extra).is_none_or(|e| e > u32::MAX as u64) {
+                return Err(Error::Unsupported(
+                    "image grew past u32 sector addressable range",
+                ));
+            }
+        }
+        if new_capacity < old_capacity {
+            let first_removed_grain = new_capacity.div_ceil(grain_size);
+            let old_grains_total = old_capacity.div_ceil(grain_size);
+            if first_removed_grain < old_grains_total {
+                self.check_removed_tail(first_removed_grain, old_grains_total)?;
+            }
+        }
+
+        self.mark_modified()?;
+        let mut new_gd = self.gd.lock().unwrap().clone();
+        let mut new_rgd = self.rgd.as_ref().map(|m| m.lock().unwrap().clone());
+        let mut new_gd_offset = old_header.gd_offset;
+        let mut new_rgd_offset = old_header.rgd_offset;
+
+        if new_gt_count > old_gt_count {
+            new_gd.resize(new_gt_count, 0);
+            if let Some(v) = new_rgd.as_mut() {
+                v.resize(new_gt_count, 0);
+            }
+            for gt_idx in old_gt_count..new_gt_count {
+                let primary = self.allocate_blank_grain_table()?;
+                new_gd[gt_idx] = primary;
+                if let Some(v) = new_rgd.as_mut() {
+                    v[gt_idx] = self.allocate_blank_grain_table()?;
+                }
+            }
+            // Redundant directory first, then primary, both durable before
+            // the header can name them.
+            if let Some(v) = new_rgd.as_ref() {
+                let sector = self.allocate_sectors(gd_sectors)?;
+                self.fixed_metadata
+                    .write()
+                    .unwrap()
+                    .insert(sector * SECTOR_SIZE, (sector + gd_sectors) * SECTOR_SIZE);
+                let mut buf = vec![0u8; (gd_sectors * SECTOR_SIZE) as usize];
+                for (i, &entry) in v.iter().enumerate() {
+                    buf[i * 4..i * 4 + 4].copy_from_slice(&entry.to_le_bytes());
+                }
+                self.dev_write(sector * SECTOR_SIZE, &buf)?;
+                self.dev_flush()?;
+                new_rgd_offset = sector;
+            }
+            let sector = self.allocate_sectors(gd_sectors)?;
+            self.fixed_metadata
+                .write()
+                .unwrap()
+                .insert(sector * SECTOR_SIZE, (sector + gd_sectors) * SECTOR_SIZE);
+            let mut buf = vec![0u8; (gd_sectors * SECTOR_SIZE) as usize];
+            for (i, &entry) in new_gd.iter().enumerate() {
+                buf[i * 4..i * 4 + 4].copy_from_slice(&entry.to_le_bytes());
+            }
+            self.dev_write(sector * SECTOR_SIZE, &buf)?;
+            self.dev_flush()?;
+            new_gd_offset = sector;
+        } else if new_capacity < old_capacity {
+            let first_removed_grain = new_capacity.div_ceil(grain_size);
+            let old_grains_total = old_capacity.div_ceil(grain_size);
+            let retained_grains = old_grains_total.min(new_gt_count_u64 * entries_per_gt);
+            if first_removed_grain < retained_grains {
+                let first_gt = (first_removed_grain / entries_per_gt) as usize;
+                let last_gt = retained_grains.div_ceil(entries_per_gt) as usize;
+                for gt_idx in first_gt..last_gt {
+                    let gt_start = gt_idx as u64 * entries_per_gt;
+                    let gte_from = first_removed_grain.saturating_sub(gt_start) as usize;
+                    let gte_to =
+                        (retained_grains.min(gt_start + entries_per_gt) - gt_start) as usize;
+                    let primary_sector = new_gd.get(gt_idx).copied().unwrap_or(0);
+                    if primary_sector != 0 {
+                        let entries = self.read_gt_entries(primary_sector)?;
+                        for (gte, &entry) in entries.iter().enumerate().take(gte_to).skip(gte_from)
+                        {
+                            if entry != 0 {
+                                self.update_gt_entry(gt_idx, gte, primary_sector, 0)?;
+                            }
+                        }
+                    }
+                    if let Some(rgd) = new_rgd.as_ref() {
+                        let redundant_sector = rgd.get(gt_idx).copied().unwrap_or(0);
+                        if redundant_sector != 0 {
+                            let entries = self.read_gt_entries(redundant_sector)?;
+                            let mut bytes = Vec::new();
+                            for (gte, &entry) in
+                                entries.iter().enumerate().take(gte_to).skip(gte_from)
+                            {
+                                if entry != 0 {
+                                    bytes.push(gte);
+                                }
+                            }
+                            if !bytes.is_empty() {
+                                for gte in bytes {
+                                    let at = (redundant_sector as u64) * SECTOR_SIZE
+                                        + (gte as u64) * GD_GT_ENTRY_SIZE;
+                                    self.dev_write(at, &0u32.to_le_bytes())?;
+                                }
+                                self.dev_flush()?;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        let mut new_header = old_header;
+        new_header.capacity = new_capacity;
+        new_header.gd_offset = new_gd_offset;
+        new_header.rgd_offset = new_rgd_offset;
+        new_header.unclean_shutdown = 1;
+        // Descriptor first, durable, then the header capacity that makes the
+        // new size and directory offsets live.
+        self.rewrite_descriptor(new_capacity)?;
+        self.dev_write(0, &new_header.encode())?;
+        self.dev_flush()?;
+
+        *self.gd.lock().unwrap() = new_gd;
+        if let Some(rgd) = new_rgd {
+            if let Some(slot) = &self.rgd {
+                *slot.lock().unwrap() = rgd;
+            }
+        }
+        {
+            let mut cache = self.gt_cache.lock().unwrap();
+            cache.loaded = None;
+            cache.entries.clear();
+        }
+        *self.virtual_size.write().unwrap() = new_virtual_size;
+        *self.header.write().unwrap() = Box::leak(Box::new(new_header));
+        Ok(())
+    }
+
     pub fn virtual_size(&self) -> u64 {
-        self.virtual_size
+        *self.virtual_size.read().unwrap()
     }
 
     /// The descriptor this image carries.
@@ -844,15 +1143,15 @@ impl VmdkReader {
     /// no parent linkage: an image declaring a parent is refused at open,
     /// so there is none to report.
     pub fn descriptor(&self) -> &Descriptor {
-        &self.descriptor
+        *self.descriptor.read().unwrap()
     }
 
     pub fn grain_size_bytes(&self) -> u64 {
-        self.header.grain_size * SECTOR_SIZE
+        self.header.read().unwrap().grain_size * SECTOR_SIZE
     }
 
     pub fn header(&self) -> &SparseHeader {
-        &self.header
+        *self.header.read().unwrap()
     }
 
     /// Whether the image was opened read-write.
@@ -907,11 +1206,11 @@ impl VmdkReader {
         let end = offset
             .checked_add(len)
             .ok_or(Error::Corrupt("offset+len overflow"))?;
-        if end > self.virtual_size {
+        if end > *self.virtual_size.read().unwrap() {
             return Err(Error::OutOfBounds {
                 offset,
                 len,
-                size: self.virtual_size,
+                size: *self.virtual_size.read().unwrap(),
             });
         }
 
@@ -953,7 +1252,9 @@ impl VmdkReader {
                     }
                     buf[written..written + chunk_len].fill(0);
                 }
-                GrainState::At(grain_sector) if self.header.is_stream_optimized() => {
+                GrainState::At(grain_sector)
+                    if self.header.read().unwrap().is_stream_optimized() =>
+                {
                     if let Some(pending) = run.take() {
                         self.read_run(buf, pending)?;
                     }
@@ -1008,7 +1309,7 @@ impl VmdkReader {
     /// off by a level.
     fn grain_address(&self, cursor: u64, end: u64) -> GrainAddress {
         let grain_bytes = self.grain_size_bytes();
-        let entries_per_gt = self.header.num_gtes_per_gt as u64;
+        let entries_per_gt = self.header.read().unwrap().num_gtes_per_gt as u64;
         let in_grain = cursor % grain_bytes;
         let grain_idx = cursor / grain_bytes;
         GrainAddress {
@@ -1030,7 +1331,9 @@ impl VmdkReader {
     fn grain_state(&self, entry: u32) -> GrainState {
         match entry {
             0 => GrainState::Unallocated,
-            GTE_ZEROED_GRAIN if self.header.uses_zeroed_grain_marker() => GrainState::Zeroed,
+            GTE_ZEROED_GRAIN if self.header.read().unwrap().uses_zeroed_grain_marker() => {
+                GrainState::Zeroed
+            }
             sector => GrainState::At(sector),
         }
     }
@@ -1096,7 +1399,7 @@ impl VmdkReader {
         let record = GrainRecord {
             stored: Extent::new(payload_at, size),
             capacity: grain_bytes,
-            minimum: grain_bytes.min(self.virtual_size - virtual_start),
+            minimum: grain_bytes.min(*self.virtual_size.read().unwrap() - virtual_start),
         };
         self.inflated
             .load(&*self.dev, key, record, in_grain, out)
@@ -1122,7 +1425,7 @@ impl VmdkReader {
         let end = off
             .checked_add(len)
             .ok_or(Error::Corrupt("grain extent overflows"))?;
-        if self.fixed_metadata.overlaps(off, end)
+        if self.fixed_metadata.read().unwrap().overlaps(off, end)
             || self.grain_tables.read().unwrap().overlaps(off, end)
         {
             return Err(Error::Corrupt(
@@ -1150,7 +1453,7 @@ impl VmdkReader {
     /// Resolve `gt[gte_idx]`, loading the grain table from disk if it
     /// isn't the one currently cached.
     fn lookup_grain(&self, gt_idx: usize, gte_idx: usize, gt_sector: u32) -> Result<u32> {
-        let entries_per_gt = self.header.num_gtes_per_gt as usize;
+        let entries_per_gt = self.header.read().unwrap().num_gtes_per_gt as usize;
         let mut cache = self.gt_cache.lock().unwrap();
         if cache.loaded != Some((gt_idx, gt_sector)) {
             // The grain directory is required to fit inside the file
@@ -1175,7 +1478,7 @@ impl VmdkReader {
             // naming the descriptor or a directory passes that bound, and
             // a write allocating a grain in it publishes the entry over
             // that metadata (#64).
-            if self.fixed_metadata.overlaps(off, end) {
+            if self.fixed_metadata.read().unwrap().overlaps(off, end) {
                 return Err(Error::Corrupt("grain table overlaps the image's metadata"));
             }
             let mut bytes = vec![0u8; len as usize];
@@ -1219,11 +1522,11 @@ impl VmdkReader {
         let end = offset
             .checked_add(len)
             .ok_or(Error::Corrupt("offset+len overflow"))?;
-        if end > self.virtual_size {
+        if end > *self.virtual_size.read().unwrap() {
             return Err(Error::OutOfBounds {
                 offset,
                 len,
-                size: self.virtual_size,
+                size: *self.virtual_size.read().unwrap(),
             });
         }
 
@@ -1360,6 +1663,9 @@ impl VmdkReader {
             self.dev_write(offsets::UNCLEAN_SHUTDOWN as u64, &[0u8])?;
             self.dev_flush()?;
             *marked = false;
+            let mut header = (**self.header.read().unwrap()).clone();
+            header.unclean_shutdown = 0;
+            *self.header.write().unwrap() = Box::leak(Box::new(header));
         }
         Ok(())
     }
@@ -1482,14 +1788,15 @@ impl VmdkReader {
     /// starting sector. Caller is responsible for writing the grain
     /// data and updating the grain table entry.
     fn allocate_grain(&self) -> Result<u32> {
-        let n = self.header.grain_size;
+        let n = self.header.read().unwrap().grain_size;
         let s = self.allocate_sectors(n)?;
         Ok(s as u32)
     }
 
     /// How many sectors one grain table occupies.
     fn grain_table_sectors(&self) -> u64 {
-        ((self.header.num_gtes_per_gt as u64) * GD_GT_ENTRY_SIZE).div_ceil(SECTOR_SIZE)
+        ((self.header.read().unwrap().num_gtes_per_gt as u64) * GD_GT_ENTRY_SIZE)
+            .div_ceil(SECTOR_SIZE)
     }
 
     /// Allocate a fresh, zero-filled grain table at the device tail.
@@ -1547,11 +1854,15 @@ impl VmdkReader {
     fn allocate_grain_table(&self, gt_idx: usize) -> Result<u32> {
         let new_gt_sector = self.allocate_blank_grain_table()?;
 
+        let (rgd_offset, gd_offset) = {
+            let h = self.header.read().unwrap();
+            (h.rgd_offset, h.gd_offset)
+        };
         if let Some(rgd) = &self.rgd {
             let redundant = self.allocate_blank_grain_table()?;
-            self.publish_directory_entry(rgd, self.header.rgd_offset, gt_idx, redundant)?;
+            self.publish_directory_entry(rgd, rgd_offset, gt_idx, redundant)?;
         }
-        self.publish_directory_entry(&self.gd, self.header.gd_offset, gt_idx, new_gt_sector)?;
+        self.publish_directory_entry(&self.gd, gd_offset, gt_idx, new_gt_sector)?;
 
         // Invalidate the GT cache slot if it happened to hold this index
         // (it can't have meaningful contents — the GT was just zeroed —
@@ -1595,7 +1906,7 @@ impl VmdkReader {
             if end > self.file_extent() {
                 return Err(Error::Corrupt("redundant grain table extends past EOF"));
             }
-            if self.fixed_metadata.overlaps(off, end) {
+            if self.fixed_metadata.read().unwrap().overlaps(off, end) {
                 return Err(Error::Corrupt(
                     "redundant grain table overlaps the image's metadata",
                 ));
@@ -1612,7 +1923,8 @@ impl VmdkReader {
         self.dev_read((primary_gt_sector as u64) * SECTOR_SIZE, &mut primary)?;
         self.dev_write((sector as u64) * SECTOR_SIZE, &primary)?;
         self.dev_flush()?;
-        self.publish_directory_entry(rgd, self.header.rgd_offset, gt_idx, sector)?;
+        let rgd_offset = self.header.read().unwrap().rgd_offset;
+        self.publish_directory_entry(rgd, rgd_offset, gt_idx, sector)?;
         merged.insert(gt_idx);
         Ok(Some(sector))
     }
