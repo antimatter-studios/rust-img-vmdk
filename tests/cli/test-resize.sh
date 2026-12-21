@@ -68,7 +68,12 @@ same "the refused shrink left the image as it was" refuse.vmdk refuse.before
 # A shrink whose removed tail has no allocated grains gives an image the
 # oracle accepts, with the retained bytes identical to before.
 qemu-img create -q -f vmdk shrink.vmdk 8M
-fill8 shrink.vmdk
+head -c 8192 /dev/urandom >s.bin
+img.vmdk shrink.vmdk write --offset 4096 <s.bin >/dev/null
+check "shrink: writing the first grains exits 0" test $? -eq 0
+head -c 4096 /dev/urandom >s2.bin
+img.vmdk shrink.vmdk write --offset $((3 * MiB + 64 * 1024 + 17)) <s2.bin >/dev/null
+check "shrink: writing across a grain boundary exits 0" test $? -eq 0
 qemu-img convert -f vmdk -O raw shrink.vmdk shrink.before.raw
 img.vmdk shrink.vmdk resize 8M >/dev/null
 check "grow to the same sector count exits 0" test $? -eq 0
