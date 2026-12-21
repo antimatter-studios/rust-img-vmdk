@@ -8,3 +8,5 @@
 
 - `img.vmdk resize` no longer answers `not implemented`; a zero or unrepresentable size is refused without changing the image, and a `streamOptimized` image or read-only file is refused untouched.
 - Resize updates the descriptor extent within its declared region, raises `uncleanShutdown` and bumps `CID` as writes do, and keeps the data, table-entry, directory-entry order with redundant copies first.
+
+- `VmdkReader::header` and `descriptor` return owned values so a resize can report the updated header and extent, and `Error` gains `ShrinkWouldDiscard`; the minor version moves for the public-API break.

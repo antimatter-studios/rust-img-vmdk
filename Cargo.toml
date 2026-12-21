@@ -1,6 +1,6 @@
 [package]
 name = "rust-img-vmdk"
-version = "0.7.0"
+version = "0.8.0"
 edition = "2021"
 # tests/main.rs holds the integration suites in one program (rust-fs-core#544).
 autotests = false
