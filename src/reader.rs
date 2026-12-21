@@ -135,7 +135,7 @@ pub struct VmdkReader {
     /// `OwnedSlice` are all `BlockRead`, and the first of those is the
     /// instrument this family measures drivers with.
     dev: Arc<dyn BlockRead>,
-    header: RwLock<SparseHeader>,
+    header: RwLock<&'static SparseHeader>,
     /// The descriptor this image carries, as parsed at open.
     ///
     /// Held rather than dropped. It is the only place the create type and
@@ -148,7 +148,7 @@ pub struct VmdkReader {
     /// The parent linkage (`parentCID`, `parentFileNameHint`) is **not**
     /// retained: [`Descriptor::parse`] reads it only to refuse an image
     /// that declares a parent, so every descriptor held here has none.
-    descriptor: RwLock<Descriptor>,
+    descriptor: RwLock<&'static Descriptor>,
     /// Cached primary grain directory (one u32 per grain table). Always
     /// small — `ceil(capacity / (grain_size * num_gtes_per_gt))` entries.
     /// Mutex-wrapped because the writer mutates entries in place when
@@ -809,8 +809,8 @@ impl VmdkReader {
 
         Ok(Self {
             dev,
-            header: RwLock::new(header),
-            descriptor: RwLock::new(descriptor),
+            header: RwLock::new(Box::leak(Box::new(header))),
+            descriptor: RwLock::new(Box::leak(Box::new(descriptor))),
             gd: Mutex::new(gd),
             rgd: redundant_gd,
             gt_cache: Mutex::new(GtCache {
@@ -874,7 +874,7 @@ impl VmdkReader {
                     let entries = self.read_gt_entries(sector)?;
                     for &entry in &entries[gte_from..gte_to] {
                         if matches!(self.grain_state(entry), GrainState::At(_)) {
-                            return Err(Error::ShrinkWouldDiscard);
+                            return Err(Error::Corrupt("resize: the removed tail contains allocated grains; shrinking would discard them"));
                         }
                     }
                 }
@@ -885,7 +885,7 @@ impl VmdkReader {
                         let entries = self.read_gt_entries(sector)?;
                         for &entry in &entries[gte_from..gte_to] {
                             if matches!(self.grain_state(entry), GrainState::At(_)) {
-                                return Err(Error::ShrinkWouldDiscard);
+                                return Err(Error::Corrupt("resize: the removed tail contains allocated grains; shrinking would discard them"));
                             }
                         }
                     }
@@ -931,10 +931,11 @@ impl VmdkReader {
         padded[..out.len()].copy_from_slice(out.as_bytes());
         self.dev_write(off, &padded)?;
         self.dev_flush()?;
-        let mut descriptor = self.descriptor.write().unwrap();
+        let mut descriptor = (**self.descriptor.read().unwrap()).clone();
         if let Some(extent) = descriptor.extents.first_mut() {
             extent.sectors = capacity;
         }
+        *self.descriptor.write().unwrap() = Box::leak(Box::new(descriptor));
         Ok(())
     }
 
@@ -963,7 +964,7 @@ impl VmdkReader {
         let _quiesced = self.writes_in_flight.write().unwrap();
         let _serialised = self.allocation.lock().unwrap();
 
-        let old_header = self.header.read().unwrap().clone();
+        let old_header: SparseHeader = (**self.header.read().unwrap()).clone();
         let old_capacity = old_header.capacity;
         if new_capacity == old_capacity {
             return Ok(());
@@ -1127,7 +1128,7 @@ impl VmdkReader {
             cache.entries.clear();
         }
         *self.virtual_size.write().unwrap() = new_virtual_size;
-        *self.header.write().unwrap() = new_header;
+        *self.header.write().unwrap() = Box::leak(Box::new(new_header));
         Ok(())
     }
 
@@ -1141,16 +1142,16 @@ impl VmdkReader {
     /// what it is, which is worth having beside the header's. It carries
     /// no parent linkage: an image declaring a parent is refused at open,
     /// so there is none to report.
-    pub fn descriptor(&self) -> Descriptor {
-        self.descriptor.read().unwrap().clone()
+    pub fn descriptor(&self) -> &Descriptor {
+        *self.descriptor.read().unwrap()
     }
 
     pub fn grain_size_bytes(&self) -> u64 {
         self.header.read().unwrap().grain_size * SECTOR_SIZE
     }
 
-    pub fn header(&self) -> SparseHeader {
-        self.header.read().unwrap().clone()
+    pub fn header(&self) -> &SparseHeader {
+        *self.header.read().unwrap()
     }
 
     /// Whether the image was opened read-write.
@@ -1662,7 +1663,9 @@ impl VmdkReader {
             self.dev_write(offsets::UNCLEAN_SHUTDOWN as u64, &[0u8])?;
             self.dev_flush()?;
             *marked = false;
-            self.header.write().unwrap().unclean_shutdown = 0;
+            let mut header = (**self.header.read().unwrap()).clone();
+            header.unclean_shutdown = 0;
+            *self.header.write().unwrap() = Box::leak(Box::new(header));
         }
         Ok(())
     }
