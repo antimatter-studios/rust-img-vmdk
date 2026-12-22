@@ -35,6 +35,9 @@ States:
 | A sparse-extent revision this crate cannot read | Refused by its version | 0.4.0 | | `corruption.rs` |
 | A text file naming a `createType` that is not a descriptor | Refused as not a VMDK | 0.4.0 | | `synthetic.rs`, `qemu_validation.rs` |
 | Fuzzed sparse-header and descriptor parsers | Supported | 0.4.0 | | `fuzz_decoders.rs` |
+| Salvage of damaged sparse VMDK extents with unknown guest ranges | Supported, read-only | 0.8.0 (#175) | antimatter-studios/rust-fs-core#526 | `salvage.rs`, `qemu_validation.rs` |
+| Large `streamOptimized` grains, read and salvaged in bounded memory | Supported, read-only | 0.8.0 (#179) | | `bounded_grain.rs` |
+| A quoted extent filename containing spaces | Supported | 0.8.0 (#197) | | `synthetic.rs`, `descriptor.rs` |
 
 ## Writing
 
@@ -46,7 +49,9 @@ States:
 | `uncleanShutdown` set while writing and cleared on flush | Supported | 0.4.0 | | `write.rs`, `tests/cli/test-info.sh` |
 | Concurrent writers | Supported | 0.4.0 | | `write.rs` |
 | Opening a `streamOptimized` image read-write | Refused: a rewritten grain cannot go back where the old one was | 0.4.0 | | `tests/cli/test-write.sh` |
-| Creating or resizing an image | Not supported | | | `tests/cli/test-unsupported.sh` |
+| Creating a `monolithicSparse` image | Supported | 0.8.0 (#195) | | `tests/cli/test-create.sh` |
+| Resizing a `monolithicSparse` image | Supported | 0.8.0 (#199) | | `tests/cli/test-resize.sh` |
+| Shrinking over allocated grains in the removed tail | Refused without changing the image | 0.8.0 (#199) | | `tests/cli/test-resize.sh` |
 
 ## Interfaces
 
@@ -55,6 +60,8 @@ States:
 | Rust API (`VmdkReader`), over a path or any `rust-fs-core` device | Supported | 0.2.0 | | `synthetic.rs` |
 | C ABI returning `FsCoreDevice` handles | Supported | 0.2.0 | | `header_names_the_built_library.rs` |
 | `img.vmdk` `info`/`get`, `read`, `write` (`--features cli`) | Supported | 0.4.0 | | `cli_write.rs`, `tests/cli/test-info.sh`, `tests/cli/test-read.sh`, `tests/cli/test-write.sh` |
-| `img.vmdk` `create`, `resize`, `set` | Not supported (`not implemented`, exit 3) | 0.4.0 | | `tests/cli/test-unsupported.sh` |
+| `img.vmdk` `create` (`--features cli`) | Supported | 0.8.0 (#195) | | `tests/cli/test-create.sh` |
 | `rust-img-vmdk doctor`, man pages, shell completions | Supported | 0.4.0 | | `tests/cli/test-names.sh`, `tests/cli/test-docs.sh` |
 | Building the tool from a checkout or a release tag with no other repository beside it, on Linux and Windows | Supported | 0.5.1 (#165) | | the `standalone` CI job |
+| `img.vmdk` `resize` (`--features cli`) | Supported | 0.8.0 (#199) | | `tests/cli/test-resize.sh` |
+| `img.vmdk` `set` | Not supported (`not implemented`, exit 3) | 0.4.0 | | `tests/cli/test-unsupported.sh` |

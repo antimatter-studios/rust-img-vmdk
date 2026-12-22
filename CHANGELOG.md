@@ -9,6 +9,40 @@ pull request; a release gathers them into a section here.
 
 ## [Unreleased]
 
+## [0.8.0] — 2026-12-22
+
+### Added
+
+- Releases carry the command-line tool for Windows, as `windows-x86_64` and `windows-arm64` zips.
+
+- `VmdkReader::create` and `img.vmdk create` write an empty `monolithicSparse` image in the layout `qemu-img` reads, with the size rounded up to a whole sector and `--force` to replace an existing file.
+
+- `VmdkReader::resize` and `img.vmdk resize` grow or shrink a `monolithicSparse` image, rounding the size up to a whole 512-byte sector and reporting the resulting `virtual_size` in the info envelope.
+- Growing past the old grain directory coverage allocates the additional grain tables and directory entries, keeping the redundant directory and redundant grain tables in step with the primary.
+- Shrinking an image whose removed tail has no allocated grains clears zeroed-grain markers, leaves the first `new_size` bytes identical and is accepted by `qemu-img`; shrinking over allocated grains is refused without changing the image.
+
+### Changed
+
+- `img.vmdk create` no longer answers `not implemented`; `set` still does.
+
+- `img.vmdk resize` no longer answers `not implemented`; a zero or unrepresentable size is refused without changing the image, and a `streamOptimized` image or read-only file is refused untouched.
+- Resize updates the descriptor extent within its declared region, raises `uncleanShutdown` and bumps `CID` as writes do, and keeps the data, table-entry, directory-entry order with redundant copies first.
+
+- **The C ABI symbol check is rust-fs-core's, run in place** (#651). `chore staticlib` and CI call `../rust-fs-core/scripts/check-c-abi-symbols.sh`, so this repository keeps no copy of the script or its guard, and the workflow checkouts follow the rust-fs-core commit that carries it.
+
+- **The C ABI is behind an `ffi` feature, off by default** (#191). `capi`
+  and rust-fs-core's `ffi` module beneath it compile only with
+  `features = ["ffi"]`, so a Rust crate that depends on this one no longer
+  links a second copy of core's `fs_core_*` symbols. A consumer of the C
+  ABI (the static library and `include/img_vmdk.h`) must now ask for
+  `ffi`; `chore staticlib` does.
+
+### Fixed
+
+- On Windows, `img.vmdk write` refuses the image as its own input, as it already does elsewhere, instead of writing it.
+
+- `Descriptor::parse` keeps a quoted extent filename containing spaces whole instead of truncating it at the first space.
+
 ## [0.7.0] — 2026-12-16
 
 ### Changed
@@ -567,7 +601,8 @@ pull request; a release gathers them into a section here.
 
 - `am-fs-core` dependency moves to 0.2.
 
-[Unreleased]: https://github.com/antimatter-studios/rust-img-vmdk/compare/v0.7.0...HEAD
+[Unreleased]: https://github.com/antimatter-studios/rust-img-vmdk/compare/v0.8.0...HEAD
+[0.8.0]: https://github.com/antimatter-studios/rust-img-vmdk/compare/v0.7.0...v0.8.0
 [0.7.0]: https://github.com/antimatter-studios/rust-img-vmdk/compare/v0.6.0...v0.7.0
 [0.6.0]: https://github.com/antimatter-studios/rust-img-vmdk/compare/v0.5.1...v0.6.0
 [0.5.1]: https://github.com/antimatter-studios/rust-img-vmdk/compare/v0.5.0...v0.5.1
