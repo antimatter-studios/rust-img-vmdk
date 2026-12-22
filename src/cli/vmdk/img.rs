@@ -142,13 +142,17 @@ fn command() -> Cmd {
         )
         .subcommand(
             Cmd::new("set")
-                .about("Change a property (not implemented)")
+                .about("Change a property of the image")
                 .arg(Arg::new("key").value_name("KEY").required(true))
                 .arg(Arg::new("value").value_name("VALUE").required(true))
                 .after_help(
-                    "Examples:\n  img.vmdk disk.vmdk set virtual_size 20G\n\n\
-                     Answers `not implemented` (exit 3): the library changes no descriptor \
-                     field.",
+                    "Examples:\n  img.vmdk disk.vmdk set dirty true\n  \
+                     img.vmdk disk.vmdk set dirty false\n\n\
+                     Supported keys: dirty (true or false), the header's \
+                     uncleanShutdown marker. Only that byte changes; the image is \
+                     otherwise left as it was. `virtual_size` is changed by `resize`; \
+                     `backing` answers `not implemented` (exit 3). An unknown key or \
+                     a malformed value is a usage error (exit 2).",
                 ),
         )
         .subcommand(
@@ -227,9 +231,12 @@ fn run(matches: &ArgMatches) -> Result<Outcome, CliError> {
             *sub.get_one::<u64>("size").expect("clap requires the size"),
             sub.get_flag("force"),
         ),
-        "set" => Err(CliError::not_implemented(
-            "set: this library changes no VMDK descriptor field",
-        )),
+        "set" => set(
+            image,
+            sub.get_one::<String>("key").expect("clap requires the key"),
+            sub.get_one::<String>("value")
+                .expect("clap requires the value"),
+        ),
         "resize" => resize(
             image,
             *sub.get_one::<u64>("size").expect("clap requires the size"),
@@ -409,6 +416,42 @@ fn read(
         }
     }
     Ok(Outcome::done())
+}
+
+/// Change one property of the image. Only `dirty true|false` is accepted;
+/// `backing` stays not implemented, and `virtual_size` belongs to `resize`.
+fn set(image: &Path, key: &str, value: &str) -> Result<Outcome, CliError> {
+    let dirty = match key {
+        "dirty" => match value {
+            "true" => true,
+            "false" => false,
+            _ => {
+                return Err(CliError::usage(format!(
+                    "set dirty: {value:?} is not true or false"
+                )))
+            }
+        },
+        "backing" => {
+            return Err(CliError::not_implemented(
+                "set: backing is not implemented: this library refuses child images",
+            ))
+        }
+        "virtual_size" => {
+            return Err(CliError::usage(
+                "set: virtual_size is changed by resize, not set",
+            ))
+        }
+        other => {
+            return Err(CliError::usage(format!(
+                "no key {other:?}; set accepts dirty (true or false)"
+            )))
+        }
+    };
+    let r = VmdkReader::open_rw(image).map_err(|e| vmdk_error(image, e))?;
+    r.set_dirty(dirty).map_err(|e| vmdk_error(image, e))?;
+    drop(r);
+    let r = open(image)?;
+    Ok(Outcome::report(envelope(&r)).with_text(format!("dirty: {dirty}")))
 }
 
 /// Create a new, empty monolithicSparse image at `image` and report it.
