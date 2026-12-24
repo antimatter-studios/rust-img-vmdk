@@ -1,15 +1,17 @@
 //! Reading a large compressed grain costs a bounded amount of memory,
-//! whatever the grain's size.
+//! whatever the grain's size, and a reader gives back what it allocated.
 //!
-//! The counting allocator below sees every allocation in this binary, so
-//! the binary holds one test: a second one running beside it would be
-//! counted with it.
+//! The counting allocator below sees every allocation in this binary, from
+//! every test running at the time. `HELD` and `PEAK` count them all, which
+//! a bound of megabytes tolerates. The tests that ask for an exact balance
+//! read `HELD_HERE`, which counts only the thread that asks.
 
 use fs_core::layers::{Encoding, Extent, SalvageAdapter};
 use fs_core::{BlockRead, FileDevice};
 use img_vmdk::salvage::VmdkSalvage;
 use img_vmdk::VmdkReader;
 use std::alloc::{GlobalAlloc, Layout, System};
+use std::cell::Cell;
 use std::fs::File;
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
@@ -21,7 +23,14 @@ struct Counting;
 static HELD: AtomicUsize = AtomicUsize::new(0);
 static PEAK: AtomicUsize = AtomicUsize::new(0);
 
+thread_local! {
+    /// Bytes this thread has allocated and not freed. Const-initialised and
+    /// without a destructor, so counting never allocates.
+    static HELD_HERE: Cell<isize> = const { Cell::new(0) };
+}
+
 fn add(bytes: usize) {
+    HELD_HERE.with(|h| h.set(h.get() + bytes as isize));
     let held = HELD.fetch_add(bytes, Ordering::SeqCst) + bytes;
     PEAK.fetch_max(held, Ordering::SeqCst);
 }
@@ -38,6 +47,7 @@ unsafe impl GlobalAlloc for Counting {
     }
     unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
         HELD.fetch_sub(layout.size(), Ordering::SeqCst);
+        HELD_HERE.with(|h| h.set(h.get() - layout.size() as isize));
         System.dealloc(ptr, layout)
     }
 }
@@ -235,4 +245,51 @@ fn a_large_grain_is_read_and_salvaged_in_bounded_memory() {
         salvage.read_encoded(&*source, stored, &encoding, 0, &mut piece)
     })
     .expect_err("a damaged grain");
+}
+
+/// How many more bytes this thread holds after `work` than before it.
+fn left_behind(work: impl FnOnce()) -> isize {
+    let before = HELD_HERE.with(Cell::get);
+    work();
+    HELD_HERE.with(Cell::get) - before
+}
+
+/// The nightly fuzz job's LeakSanitizer finding (#205), on the stable
+/// toolchain: the inputs are the committed seeds it stopped on.
+#[test]
+fn opening_and_dropping_an_image_releases_everything() {
+    let corpus = Path::new(env!("CARGO_MANIFEST_DIR")).join("fuzz/corpus/image");
+    for name in ["sparse.vmdk", "stream_optimized.vmdk"] {
+        let path = corpus.join(name);
+        let open_and_read = || {
+            let device = Arc::new(FileDevice::open(&path).expect("open the seed"));
+            let reader = VmdkReader::open_on_device(device).expect("a sound image");
+            assert!(!reader.descriptor().extents.is_empty());
+            assert_eq!(reader.header().grain_size, 128);
+            let mut piece = [0u8; 512];
+            reader.read_at(0, &mut piece).expect("read");
+            assert_eq!(piece, [b'A'; 512]);
+        };
+        // Anything a process sets up once is set up here, uncounted.
+        open_and_read();
+        let left = left_behind(open_and_read);
+        assert_eq!(left, 0, "{name}: a dropped reader left {left} bytes");
+    }
+}
+
+/// A flush lowers `uncleanShutdown` in the header the reader holds. Doing
+/// it many times must not cost more memory than doing it once (#205).
+#[test]
+fn repeated_flushes_keep_no_header_behind() {
+    let path = crate::common::TempPath::new("repeated_flushes");
+    let disk = VmdkReader::create(&path, 4 * MIB as u64).expect("create");
+    let cycle = |byte: u8| {
+        disk.write_at(0, &[byte; 512]).expect("write");
+        disk.flush().expect("flush");
+        assert_eq!(disk.header().unclean_shutdown, 0);
+    };
+    // The first allocates the grain and fills the caches.
+    cycle(1);
+    let left = left_behind(|| (2..34).for_each(cycle));
+    assert_eq!(left, 0, "32 write-and-flush cycles left {left} bytes");
 }
