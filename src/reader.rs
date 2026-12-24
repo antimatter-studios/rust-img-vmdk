@@ -87,6 +87,7 @@ use crate::descriptor::Descriptor;
 use crate::error::{Error, Result};
 use crate::grain::{Fault, GrainCache, GrainRecord};
 use crate::header::{offsets, SparseHeader, GTE_ZEROED_GRAIN, HEADER_SIZE};
+use crate::versions::Versions;
 use fs_core::layers::Extent;
 use fs_core::{BlockDevice, BlockRead, FileDevice};
 use std::path::Path;
@@ -135,7 +136,8 @@ pub struct VmdkReader {
     /// `OwnedSlice` are all `BlockRead`, and the first of those is the
     /// instrument this family measures drivers with.
     dev: Arc<dyn BlockRead>,
-    header: RwLock<&'static SparseHeader>,
+    /// The header, as last written: a resize replaces it.
+    header: Versions<SparseHeader>,
     /// The descriptor this image carries, as parsed at open.
     ///
     /// Held rather than dropped. It is the only place the create type and
@@ -148,7 +150,7 @@ pub struct VmdkReader {
     /// The parent linkage (`parentCID`, `parentFileNameHint`) is **not**
     /// retained: [`Descriptor::parse`] reads it only to refuse an image
     /// that declares a parent, so every descriptor held here has none.
-    descriptor: RwLock<&'static Descriptor>,
+    descriptor: Versions<Descriptor>,
     /// Cached primary grain directory (one u32 per grain table). Always
     /// small — `ceil(capacity / (grain_size * num_gtes_per_gt))` entries.
     /// Mutex-wrapped because the writer mutates entries in place when
@@ -809,8 +811,8 @@ impl VmdkReader {
 
         Ok(Self {
             dev,
-            header: RwLock::new(Box::leak(Box::new(header))),
-            descriptor: RwLock::new(Box::leak(Box::new(descriptor))),
+            header: Versions::new(header),
+            descriptor: Versions::new(descriptor),
             gd: Mutex::new(gd),
             rgd: redundant_gd,
             gt_cache: Mutex::new(GtCache {
@@ -836,7 +838,7 @@ impl VmdkReader {
     /// Read the entries of one grain table, bounds-checked against the
     /// device and the fixed metadata.
     fn read_gt_entries(&self, gt_sector: u32) -> Result<Vec<u32>> {
-        let entries_per_gt = self.header.read().unwrap().num_gtes_per_gt as usize;
+        let entries_per_gt = self.header.current().num_gtes_per_gt as usize;
         let len = (entries_per_gt as u64) * GD_GT_ENTRY_SIZE;
         let off = (gt_sector as u64) * SECTOR_SIZE;
         let end = off
@@ -860,7 +862,7 @@ impl VmdkReader {
     /// Refuse a shrink whose removed tail holds any allocated grain in either
     /// copy of the grain tables.
     fn check_removed_tail(&self, first_grain: u64, old_grains: u64) -> Result<()> {
-        let entries_per_gt = u64::from(self.header.read().unwrap().num_gtes_per_gt);
+        let entries_per_gt = u64::from(self.header.current().num_gtes_per_gt);
         let gd = self.gd.lock().unwrap().clone();
         let rgd = self.rgd.as_ref().map(|m| m.lock().unwrap().clone());
         let first_gt = (first_grain / entries_per_gt) as usize;
@@ -931,11 +933,11 @@ impl VmdkReader {
         padded[..out.len()].copy_from_slice(out.as_bytes());
         self.dev_write(off, &padded)?;
         self.dev_flush()?;
-        let mut descriptor = (**self.descriptor.read().unwrap()).clone();
+        let mut descriptor = self.descriptor.current().clone();
         if let Some(extent) = descriptor.extents.first_mut() {
             extent.sectors = capacity;
         }
-        *self.descriptor.write().unwrap() = Box::leak(Box::new(descriptor));
+        self.descriptor.set(descriptor);
         Ok(())
     }
 
@@ -964,7 +966,7 @@ impl VmdkReader {
         let _quiesced = self.writes_in_flight.write().unwrap();
         let _serialised = self.allocation.lock().unwrap();
 
-        let old_header: SparseHeader = (**self.header.read().unwrap()).clone();
+        let old_header: SparseHeader = self.header.current().clone();
         let old_capacity = old_header.capacity;
         if new_capacity == old_capacity {
             return Ok(());
@@ -1128,7 +1130,7 @@ impl VmdkReader {
             cache.entries.clear();
         }
         *self.virtual_size.write().unwrap() = new_virtual_size;
-        *self.header.write().unwrap() = Box::leak(Box::new(new_header));
+        self.header.set(new_header);
         Ok(())
     }
 
@@ -1143,15 +1145,15 @@ impl VmdkReader {
     /// no parent linkage: an image declaring a parent is refused at open,
     /// so there is none to report.
     pub fn descriptor(&self) -> &Descriptor {
-        *self.descriptor.read().unwrap()
+        self.descriptor.current()
     }
 
     pub fn grain_size_bytes(&self) -> u64 {
-        self.header.read().unwrap().grain_size * SECTOR_SIZE
+        self.header.current().grain_size * SECTOR_SIZE
     }
 
     pub fn header(&self) -> &SparseHeader {
-        *self.header.read().unwrap()
+        self.header.current()
     }
 
     /// Whether the image was opened read-write.
@@ -1252,9 +1254,7 @@ impl VmdkReader {
                     }
                     buf[written..written + chunk_len].fill(0);
                 }
-                GrainState::At(grain_sector)
-                    if self.header.read().unwrap().is_stream_optimized() =>
-                {
+                GrainState::At(grain_sector) if self.header.current().is_stream_optimized() => {
                     if let Some(pending) = run.take() {
                         self.read_run(buf, pending)?;
                     }
@@ -1309,7 +1309,7 @@ impl VmdkReader {
     /// off by a level.
     fn grain_address(&self, cursor: u64, end: u64) -> GrainAddress {
         let grain_bytes = self.grain_size_bytes();
-        let entries_per_gt = self.header.read().unwrap().num_gtes_per_gt as u64;
+        let entries_per_gt = self.header.current().num_gtes_per_gt as u64;
         let in_grain = cursor % grain_bytes;
         let grain_idx = cursor / grain_bytes;
         GrainAddress {
@@ -1331,7 +1331,7 @@ impl VmdkReader {
     fn grain_state(&self, entry: u32) -> GrainState {
         match entry {
             0 => GrainState::Unallocated,
-            GTE_ZEROED_GRAIN if self.header.read().unwrap().uses_zeroed_grain_marker() => {
+            GTE_ZEROED_GRAIN if self.header.current().uses_zeroed_grain_marker() => {
                 GrainState::Zeroed
             }
             sector => GrainState::At(sector),
@@ -1453,7 +1453,7 @@ impl VmdkReader {
     /// Resolve `gt[gte_idx]`, loading the grain table from disk if it
     /// isn't the one currently cached.
     fn lookup_grain(&self, gt_idx: usize, gte_idx: usize, gt_sector: u32) -> Result<u32> {
-        let entries_per_gt = self.header.read().unwrap().num_gtes_per_gt as usize;
+        let entries_per_gt = self.header.current().num_gtes_per_gt as usize;
         let mut cache = self.gt_cache.lock().unwrap();
         if cache.loaded != Some((gt_idx, gt_sector)) {
             // The grain directory is required to fit inside the file
@@ -1663,9 +1663,13 @@ impl VmdkReader {
             self.dev_write(offsets::UNCLEAN_SHUTDOWN as u64, &[0u8])?;
             self.dev_flush()?;
             *marked = false;
-            let mut header = (**self.header.read().unwrap()).clone();
-            header.unclean_shutdown = 0;
-            *self.header.write().unwrap() = Box::leak(Box::new(header));
+            // Only when the held header says otherwise: a replaced header is
+            // kept until the reader is dropped, and flushes are unlimited.
+            if self.header.current().unclean_shutdown != 0 {
+                let mut header = self.header.current().clone();
+                header.unclean_shutdown = 0;
+                self.header.set(header);
+            }
         }
         Ok(())
     }
@@ -1788,15 +1792,14 @@ impl VmdkReader {
     /// starting sector. Caller is responsible for writing the grain
     /// data and updating the grain table entry.
     fn allocate_grain(&self) -> Result<u32> {
-        let n = self.header.read().unwrap().grain_size;
+        let n = self.header.current().grain_size;
         let s = self.allocate_sectors(n)?;
         Ok(s as u32)
     }
 
     /// How many sectors one grain table occupies.
     fn grain_table_sectors(&self) -> u64 {
-        ((self.header.read().unwrap().num_gtes_per_gt as u64) * GD_GT_ENTRY_SIZE)
-            .div_ceil(SECTOR_SIZE)
+        ((self.header.current().num_gtes_per_gt as u64) * GD_GT_ENTRY_SIZE).div_ceil(SECTOR_SIZE)
     }
 
     /// Allocate a fresh, zero-filled grain table at the device tail.
@@ -1855,7 +1858,7 @@ impl VmdkReader {
         let new_gt_sector = self.allocate_blank_grain_table()?;
 
         let (rgd_offset, gd_offset) = {
-            let h = self.header.read().unwrap();
+            let h = self.header.current();
             (h.rgd_offset, h.gd_offset)
         };
         if let Some(rgd) = &self.rgd {
@@ -1923,7 +1926,7 @@ impl VmdkReader {
         self.dev_read((primary_gt_sector as u64) * SECTOR_SIZE, &mut primary)?;
         self.dev_write((sector as u64) * SECTOR_SIZE, &primary)?;
         self.dev_flush()?;
-        let rgd_offset = self.header.read().unwrap().rgd_offset;
+        let rgd_offset = self.header.current().rgd_offset;
         self.publish_directory_entry(rgd, rgd_offset, gt_idx, sector)?;
         merged.insert(gt_idx);
         Ok(Some(sector))
