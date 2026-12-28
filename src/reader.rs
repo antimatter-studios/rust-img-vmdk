@@ -730,6 +730,33 @@ impl VmdkReader {
             .checked_mul(SECTOR_SIZE)
             .ok_or(Error::Corrupt("capacity*512 overflow"))?;
 
+        // A compressed grain is inflated into a buffer bounded by the grain
+        // size the header declares. Validate that size against the image
+        // actually present before any grain is read: a tiny crafted file
+        // with a 1 GiB grain field must not ask for 1 GiB of work or buffer
+        // it cannot justify. A real stream may have a compressed record
+        // shorter than one grain, but not a grain larger than both the file
+        // and the virtual disk it describes.
+        if header.is_stream_optimized() {
+            let grain_bytes = header
+                .grain_size
+                .checked_mul(SECTOR_SIZE)
+                .ok_or(Error::Corrupt(
+                    "grain_size in sectors overflows a byte count",
+                ))?;
+            if grain_bytes > MAX_STREAM_OPTIMIZED_GRAIN_BYTES {
+                return Err(Error::Corrupt(
+                    "a stream-optimized grain larger than 1 GiB, which qemu refuses as an invalid \
+                     granularity",
+                ));
+            }
+            if grain_bytes > dev_size && grain_bytes > virtual_size {
+                return Err(Error::Corrupt(
+                    "a compressed grain is larger than both the image file and the virtual disk",
+                ));
+            }
+        }
+
         // Allocation cursor: round the device's current size up to the
         // next sector. Newly allocated grains/tables land at the tail.
         let alloc_cursor = dev_size.div_ceil(SECTOR_SIZE);
@@ -1385,7 +1412,26 @@ impl VmdkReader {
                  that points at it",
             ));
         }
-        let grain_bytes = self.grain_size_bytes();
+        let grain_bytes = self
+            .header
+            .current()
+            .grain_size
+            .checked_mul(SECTOR_SIZE)
+            .ok_or(Error::Corrupt(
+                "grain_size in sectors overflows a byte count",
+            ))?;
+        if grain_bytes > MAX_STREAM_OPTIMIZED_GRAIN_BYTES {
+            return Err(Error::Corrupt(
+                "a stream-optimized grain larger than 1 GiB, which qemu refuses as an invalid \
+                 granularity",
+            ));
+        }
+        let virtual_size = *self.virtual_size.read().unwrap();
+        if grain_bytes > self.dev.size_bytes() && grain_bytes > virtual_size {
+            return Err(Error::Corrupt(
+                "a compressed grain is larger than both the image file and the virtual disk",
+            ));
+        }
         // No zlib stream of one grain is longer than zlib's own
         // `deflateBound` for it (the bound for any compression settings),
         // so a longer record is corrupt -- and is refused before its
@@ -1396,10 +1442,15 @@ impl VmdkReader {
             ));
         }
         let payload_at = self.grain_host_offset(grain_sector, MARKER, size)?;
+        let remaining = virtual_size
+            .checked_sub(virtual_start)
+            .ok_or(Error::Corrupt(
+                "a compressed grain starts past the virtual disk",
+            ))?;
         let record = GrainRecord {
             stored: Extent::new(payload_at, size),
             capacity: grain_bytes,
-            minimum: grain_bytes.min(*self.virtual_size.read().unwrap() - virtual_start),
+            minimum: grain_bytes.min(remaining),
         };
         self.inflated
             .load(&*self.dev, key, record, in_grain, out)
@@ -2122,6 +2173,9 @@ pub(crate) fn descriptor_agrees_with_header(
 /// The largest grain, in sectors, a stream-optimized image may declare:
 /// qemu's limit for any VMDK, 1 GiB.
 pub(crate) const MAX_STREAM_OPTIMIZED_GRAIN_SECTORS: u64 = 0x20_0000;
+/// The same limit in bytes.
+pub(crate) const MAX_STREAM_OPTIMIZED_GRAIN_BYTES: u64 =
+    MAX_STREAM_OPTIMIZED_GRAIN_SECTORS * SECTOR_SIZE;
 
 fn grain_to_vmdk_error(fault: Fault) -> Error {
     match fault {
@@ -2132,6 +2186,10 @@ fn grain_to_vmdk_error(fault: Fault) -> Error {
         }
         Fault::Short => Error::Corrupt("a compressed grain inflates to less than one grain"),
         Fault::Changed => Error::Corrupt("a compressed grain changed after it was checked"),
+        Fault::Allocate => Error::Io(std::io::Error::new(
+            std::io::ErrorKind::OutOfMemory,
+            "allocating a compressed grain failed",
+        )),
     }
 }
 

@@ -336,8 +336,10 @@ fn range(size: u64, offset: Option<u64>, length: Option<u64>) -> Result<(u64, u6
 /// Stream the guest's bytes. Each chunk is read before it is written, so
 /// an image that turns out unreadable part-way stops with status 1; what
 /// can be refused up front (no image, a range past the end) is refused
-/// before a byte is written. `-o FILE` writes `FILE.partial` and renames
-/// it, so FILE is never left half written, and skips runs of zeros so a
+/// before a byte is written. `-o FILE` stages through a private temporary
+/// file with an unpredictable name in FILE's directory and persists it
+/// atomically, so FILE is never left half written, a predictable
+/// `.partial` path is never followed, and runs of zeros are skipped so a
 /// mostly empty disk makes a sparse file.
 fn read(
     image: &Path,
@@ -374,14 +376,25 @@ fn read(
             }
         }
         Some(dest) => {
-            let mut partial = dest.as_os_str().to_owned();
-            partial.push(".partial");
-            let partial = PathBuf::from(partial);
-            let copied = (|| -> Result<(), CliError> {
-                let io = |e: std::io::Error| {
-                    CliError::failed(format!("write {}: {e}", partial.display()))
-                };
-                let mut f = std::fs::File::create(&partial).map_err(io)?;
+            if same_file_or_path(image, &dest) {
+                return Err(CliError::failed(format!(
+                    "{}: the output aliases the image being read",
+                    dest.display()
+                )));
+            }
+            let parent = dest
+                .parent()
+                .filter(|p| !p.as_os_str().is_empty())
+                .unwrap_or_else(|| Path::new("."));
+            let mut temp = tempfile::Builder::new()
+                .prefix(".img.vmdk-partial-")
+                .tempfile_in(parent)
+                .map_err(|e| CliError::failed(format!("write {}: {e}", dest.display())))?;
+            let partial = temp.path().to_path_buf();
+            let io =
+                |e: std::io::Error| CliError::failed(format!("write {}: {e}", partial.display()));
+            {
+                let f = temp.as_file_mut();
                 let mut at = offset;
                 let end = offset + length;
                 while at < end {
@@ -398,14 +411,11 @@ fn read(
                 // A trailing run of zeros was skipped, not written: the
                 // length is set, not implied.
                 f.set_len(length).map_err(io)?;
-                f.sync_all().map_err(io)
-            })();
-            if let Err(e) = copied {
-                let _ = std::fs::remove_file(&partial);
-                return Err(e);
+                f.sync_all().map_err(io)?;
             }
-            std::fs::rename(&partial, &dest)
-                .map_err(|e| CliError::failed(format!("rename to {}: {e}", dest.display())))?;
+            temp.persist(&dest).map_err(|e| {
+                CliError::failed(format!("rename to {}: {}", dest.display(), e.error))
+            })?;
         }
     }
     Ok(Outcome::done())
@@ -496,6 +506,30 @@ fn stdin_file() -> Option<std::fs::File> {
 #[cfg(not(unix))]
 fn stdin_file() -> Option<std::fs::File> {
     None
+}
+
+/// Whether `dest` and `image` name the same file, or would once `dest`
+/// exists. Asked of the operating system so a symlink or hard link is
+/// caught too; a missing destination is compared by its resolved directory
+/// and final component.
+fn same_file_or_path(image: &Path, dest: &Path) -> bool {
+    if let (Ok(image), Ok(dest)) = (
+        same_file::Handle::from_path(image),
+        same_file::Handle::from_path(dest),
+    ) {
+        return image == dest;
+    }
+    let Ok(image) = std::fs::canonicalize(image) else {
+        return false;
+    };
+    let Some(name) = dest.file_name() else {
+        return false;
+    };
+    let parent = dest
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    std::fs::canonicalize(parent).is_ok_and(|parent| parent.join(name) == image)
 }
 
 /// Whether stdin is the file at `image`: an image written from itself
