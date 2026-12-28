@@ -168,6 +168,13 @@ name = "cli_write"
 path = "tests/cli_write.rs"
 required-features = ["cli"]
 
+# `img.vmdk read -o`'s staging and source-alias refusals against the built
+# binary. Needs the `rust-img-vmdk` target, which needs `cli`.
+[[test]]
+name = "cli_read"
+path = "tests/cli_read.rs"
+required-features = ["cli"]
+
 # Keep test assertions and overflow checks, without per-executable debug info.
 [profile.test]
 debug = false
