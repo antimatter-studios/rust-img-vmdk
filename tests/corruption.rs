@@ -822,3 +822,66 @@ fn random_patches_never_panic_open_read_or_write() {
          paths were barely reached"
     );
 }
+
+/// A stream-optimized image's grain is inflated into a buffer of the size
+/// the header declares, and the format permits up to 1 GiB. A tiny crafted
+/// image can therefore declare a grain much larger than the image itself
+/// (and than its virtual disk), asking the reader for a huge allocation it
+/// cannot justify. Refuse the metadata at open, before any grain is read or
+/// allocated.
+#[test]
+fn a_stream_optimized_grain_larger_than_the_image_is_refused_at_open() {
+    use flate2::write::ZlibEncoder;
+    use flate2::Compression;
+    use std::io::Write;
+
+    let path = tmp_path("stream_oversized_grain");
+    // A valid 512-byte virtual disk: one sector, one grain, compressed.
+    let mut header = [0u8; HEADER_SIZE];
+    header[0..4].copy_from_slice(&MAGIC.to_le_bytes());
+    header[4..8].copy_from_slice(&3u32.to_le_bytes()); // stream-optimized revision
+    header[12..20].copy_from_slice(&1u64.to_le_bytes()); // capacity: one sector
+    header[20..28].copy_from_slice(&0x20_0000u64.to_le_bytes()); // grain: 1 GiB
+    header[28..36].copy_from_slice(&1u64.to_le_bytes()); // descriptor at sector 1
+    header[36..44].copy_from_slice(&1u64.to_le_bytes()); // one descriptor sector
+    header[44..48].copy_from_slice(&512u32.to_le_bytes());
+    header[56..64].copy_from_slice(&2u64.to_le_bytes()); // grain directory at sector 2
+    header[64..72].copy_from_slice(&8u64.to_le_bytes()); // overHead: grains from sector 8
+    header[73..77].copy_from_slice(b"\n \r\n");
+    header[77..79].copy_from_slice(&1u16.to_le_bytes()); // DEFLATE
+
+    let descriptor = "# Disk DescriptorFile\nversion=1\nCID=fffffffe\nparentCID=ffffffff\n\
+                      createType=\"streamOptimized\"\n\nRW 1 SPARSE \"tiny.vmdk\"\n";
+
+    let mut compressed = Vec::new();
+    let mut encoder = ZlibEncoder::new(&mut compressed, Compression::default());
+    encoder.write_all(&[0u8; 512]).unwrap();
+    encoder.finish().unwrap();
+
+    let mut file = File::create(&path).unwrap();
+    write_at(&mut file, 0, &header);
+    write_at(&mut file, 512, descriptor.as_bytes());
+    // Grain directory: one table at sector 3.
+    write_at(&mut file, 2 * 512, &3u32.to_le_bytes());
+    // Grain table: grain 0's compressed record starts at sector 8.
+    write_at(&mut file, 3 * 512, &8u32.to_le_bytes());
+    // Marker: virtual LBA 0, then the compressed length and zlib payload.
+    let mut marker = [0u8; 12];
+    marker[8..12].copy_from_slice(&(compressed.len() as u32).to_le_bytes());
+    write_at(&mut file, 8 * 512, &marker);
+    write_at(&mut file, 8 * 512 + 12, &compressed);
+    let end = 8 * 512 + 12 + compressed.len() as u64;
+    file.set_len(end.next_multiple_of(512)).unwrap();
+
+    match VmdkReader::open(&path) {
+        Err(Error::Corrupt(msg)) => assert!(
+            msg.contains("compressed grain") && msg.contains("larger"),
+            "refused for the wrong reason: {msg}"
+        ),
+        Err(other) => panic!("refused for the wrong reason: {other}"),
+        Ok(r) => panic!(
+            "a tiny image accepted a 1 GiB grain ({} bytes) without a bound",
+            r.grain_size_bytes()
+        ),
+    }
+}

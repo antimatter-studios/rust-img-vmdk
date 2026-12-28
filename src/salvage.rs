@@ -490,6 +490,7 @@ fn grain_to_fs_error(fault: Fault) -> fs_core::Error {
         Fault::Zlib | Fault::Unfinished | Fault::Short | Fault::Changed => {
             fs_core::Error::Custom("invalid VMDK zlib grain".into())
         }
+        Fault::Allocate => fs_core::Error::Custom("allocating a VMDK grain failed".into()),
     }
 }
 

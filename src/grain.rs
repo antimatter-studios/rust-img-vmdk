@@ -47,6 +47,8 @@ pub(crate) enum Fault {
     Short,
     /// The source no longer holds the record that was checked.
     Changed,
+    /// A buffer for the compressed grain could not be allocated.
+    Allocate,
 }
 
 /// A fingerprint of each chunk of a record, taken as it is first read.
@@ -65,6 +67,7 @@ impl Prints {
         match self.chunks.get(chunk) {
             Some(&seen) if seen == print => Ok(()),
             None if !self.checked => {
+                self.chunks.try_reserve(1).map_err(|_| Fault::Allocate)?;
                 self.chunks.push(print);
                 Ok(())
             }
@@ -85,16 +88,25 @@ struct Stream {
     done: bool,
 }
 
+/// A zero-filled buffer of `len` bytes, falling back to a clean error
+/// instead of aborting the process when memory is unavailable.
+fn zeroed(len: usize) -> Result<Vec<u8>, Fault> {
+    let mut buffer = Vec::new();
+    buffer.try_reserve_exact(len).map_err(|_| Fault::Allocate)?;
+    buffer.resize(len, 0);
+    Ok(buffer)
+}
+
 impl Stream {
-    fn new() -> Self {
-        Stream {
+    fn new() -> Result<Self, Fault> {
+        Ok(Stream {
             inflate: flate2::Decompress::new(true),
-            input: vec![0; CHUNK],
+            input: zeroed(CHUNK)?,
             start: 0,
             end: 0,
             read: 0,
             done: false,
-        }
+        })
     }
 
     /// Inflate the next bytes of the grain into `output`, returning how
@@ -170,8 +182,8 @@ fn check(
     out: &mut [u8],
 ) -> Result<(), Fault> {
     out.fill(0);
-    let mut stream = Stream::new();
-    let mut grain = vec![0; CHUNK];
+    let mut stream = Stream::new()?;
+    let mut grain = zeroed(CHUNK)?;
     let mut at = 0u64;
     let outcome = loop {
         match stream.next(source, record, prints, &mut grain) {
@@ -214,22 +226,22 @@ struct Streamed {
 }
 
 impl Streamed {
-    fn new(record: GrainRecord, prints: Prints) -> Self {
-        Streamed {
+    fn new(record: GrainRecord, prints: Prints) -> Result<Self, Fault> {
+        Ok(Streamed {
             record,
             prints,
-            stream: Stream::new(),
-            window: vec![0; CHUNK],
+            stream: Stream::new()?,
+            window: zeroed(CHUNK)?,
             window_at: 0,
             window_len: 0,
-        }
+        })
     }
 
     fn read(&mut self, source: &dyn BlockRead, from: u64, out: &mut [u8]) -> Result<(), Fault> {
         out.fill(0);
         // The stream only goes forward.
         if from < self.window_at {
-            self.stream = Stream::new();
+            self.stream = Stream::new()?;
             self.window_at = 0;
             self.window_len = 0;
         }
@@ -308,13 +320,14 @@ impl<K: PartialEq> GrainCache<K> {
     ) -> Result<(), Fault> {
         let mut prints = Prints::default();
         let kept = if record.capacity <= HELD_GRAIN {
-            let mut grain = vec![0; record.capacity as usize];
+            let capacity = usize::try_from(record.capacity).map_err(|_| Fault::Allocate)?;
+            let mut grain = zeroed(capacity)?;
             check(source, &record, &mut prints, 0, &mut grain)?;
             copy_shared(0, &grain, from, out);
             Kept::Whole(Arc::new(grain))
         } else {
             check(source, &record, &mut prints, from, out)?;
-            Kept::Streamed(Box::new(Streamed::new(record, prints)))
+            Kept::Streamed(Box::new(Streamed::new(record, prints)?))
         };
         *self.0.lock().unwrap() = Some((key, kept));
         Ok(())
