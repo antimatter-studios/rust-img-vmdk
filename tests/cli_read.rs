@@ -72,9 +72,12 @@ fn read_output_does_not_clobber_a_preexisting_partial_file() {
         "read -o failed: {}",
         String::from_utf8_lossy(&out.stderr)
     );
-    assert_eq!(std::fs::read(&dest).unwrap(), PAYLOAD);
     assert_eq!(
-        std::fs::read(&partial).unwrap(),
+        common::read_region(&dest, 0, PAYLOAD.len()).as_slice(),
+        &PAYLOAD[..]
+    );
+    assert_eq!(
+        common::read_region(&partial, 0, b"PREEXISTING".len()).as_slice(),
         b"PREEXISTING",
         "read -o replaced a pre-existing .partial file"
     );
@@ -99,11 +102,14 @@ fn read_output_does_not_follow_a_preexisting_partial_symlink() {
         String::from_utf8_lossy(&out.stderr)
     );
     assert_eq!(
-        std::fs::read(&sentinel).unwrap(),
+        common::read_region(&sentinel, 0, b"SENTINEL-MUST-SURVIVE".len()).as_slice(),
         b"SENTINEL-MUST-SURVIVE",
         "read -o wrote through the predictable .partial symlink"
     );
-    assert_eq!(std::fs::read(&dest).unwrap(), PAYLOAD);
+    assert_eq!(
+        common::read_region(&dest, 0, PAYLOAD.len()).as_slice(),
+        &PAYLOAD[..]
+    );
     assert!(
         std::fs::symlink_metadata(&partial).is_ok(),
         "read -o removed or replaced the pre-existing symlink"
@@ -115,7 +121,7 @@ fn read_output_does_not_follow_a_preexisting_partial_symlink() {
 fn read_refuses_the_image_as_its_own_output() {
     let dir = unique_dir("alias");
     let image = image_in(&dir, "disk.vmdk");
-    let before = std::fs::read(&image).unwrap();
+    let before = common::snapshot(&image);
 
     let out = read_to(&image, &image);
     let stderr = String::from_utf8_lossy(&out.stderr);
@@ -128,8 +134,8 @@ fn read_refuses_the_image_as_its_own_output() {
         "refused, but not as an image alias: {stderr}"
     );
     assert_eq!(
-        std::fs::read(&image).unwrap(),
-        before,
+        common::first_difference(&before, &image),
+        None,
         "the refused read changed the image"
     );
     let _ = std::fs::remove_dir_all(&dir);
@@ -142,7 +148,7 @@ fn read_refuses_a_symlink_alias_of_the_image_as_its_output() {
     let image = image_in(&dir, "disk.vmdk");
     let dest = dir.join("alias.raw");
     std::os::unix::fs::symlink(&image, &dest).unwrap();
-    let before = std::fs::read(&image).unwrap();
+    let before = common::snapshot(&image);
 
     let out = read_to(&image, &dest);
     let stderr = String::from_utf8_lossy(&out.stderr);
@@ -152,8 +158,8 @@ fn read_refuses_a_symlink_alias_of_the_image_as_its_output() {
         "refused, but not as an image alias: {stderr}"
     );
     assert_eq!(
-        std::fs::read(&image).unwrap(),
-        before,
+        common::first_difference(&before, &image),
+        None,
         "the refused read changed the image"
     );
     let _ = std::fs::remove_dir_all(&dir);
