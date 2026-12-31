@@ -106,6 +106,9 @@ chore_min_version: 0.6.0
 #   rust-fs-core's family-check refuses one.
 vars:
   TRIPLE: aarch64-apple-darwin
+  # The rust-fs-core release the workflows pin and release-cli's core-ref
+  # names; Cargo.toml and Cargo.lock resolve the same version (v0.8.0).
+  FS_CORE_REF: v0.8.0
   # `[package].name` is rust-img-vmdk; `[lib].name` is vmdk, so cargo writes
   # libimg_vmdk.a. The header mirrors the lib name, not the package name.
   LIBNAME: img_vmdk

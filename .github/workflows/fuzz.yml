@@ -53,7 +53,7 @@ jobs:
       - uses: actions/checkout@v4
         with:
           repository: antimatter-studios/rust-fs-core
-          ref: 9ef5c0d03ce862a874ccbfc6b28306d3255df0ba
+          ref: 95594bd352781e0429f8bf0a969a9d3f6b7147be
           path: rust-fs-core
 
       # Nightly, not the pin in rust-toolchain.toml. cargo-fuzz needs
