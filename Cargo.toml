@@ -111,6 +111,22 @@ saphyr = "0.0.12"
 serde_json = "1"
 toml = "1.1.5"
 
+# The single integration runner: every ordinary suite is a module here
+# (rust-fs-core#544).
+[[test]]
+name = "main"
+path = "tests/main.rs"
+
+# The static-library task invokes this contract check on its own.
+[[test]]
+name = "header_names_the_built_library"
+path = "tests/header_names_the_built_library.rs"
+
+# The replay installs a process-wide panic hook and exits on a hung decoder.
+[[test]]
+name = "fuzz_decoders"
+path = "tests/fuzz_decoders.rs"
+
 # TAKEN OUT OF `--all-targets`, AND THAT IS THE POINT.
 #
 # tests/qemu_validation.rs opens with `#![cfg(feature = "qemu-validation")]`,
@@ -132,20 +148,6 @@ toml = "1.1.5"
 # which names both halves, `--features qemu-validation --test
 # qemu_validation` -- is unaffected. See #116.
 [[test]]
-name = "main"
-path = "tests/main.rs"
-
-# The static-library task invokes this contract check on its own.
-[[test]]
-name = "header_names_the_built_library"
-path = "tests/header_names_the_built_library.rs"
-
-# The replay installs a process-wide panic hook and exits on a hung decoder.
-[[test]]
-name = "fuzz_decoders"
-path = "tests/fuzz_decoders.rs"
-
-[[test]]
 name = "qemu_validation"
 path = "tests/qemu_validation.rs"
 required-features = ["qemu-validation"]
@@ -160,16 +162,17 @@ panic = "unwind"
 opt-level = 1
 panic = "unwind"
 
-# `img.vmdk write`'s refusals against the built binary. Needs the
-# `rust-img-vmdk` target, which needs `cli`; the debug and release tiers
-# pass `--features cli`, so they build and run it.
+# `img.vmdk write`'s refusals against the built binary, kept as its own
+# feature-gated target because it needs `cli`'s `rust-img-vmdk` binary; the
+# debug and release tiers pass `--features cli`, so they build and run it.
 [[test]]
 name = "cli_write"
 path = "tests/cli_write.rs"
 required-features = ["cli"]
 
 # `img.vmdk read -o`'s staging and source-alias refusals against the built
-# binary. Needs the `rust-img-vmdk` target, which needs `cli`.
+# binary, kept as its own feature-gated target because it needs `cli`'s
+# `rust-img-vmdk` binary.
 [[test]]
 name = "cli_read"
 path = "tests/cli_read.rs"
