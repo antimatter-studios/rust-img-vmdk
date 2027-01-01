@@ -83,7 +83,7 @@ same-file = { version = "1.0.6", optional = true }
 # `[patch.crates-io]` in an uncommitted .cargo/config.toml; see AGENTS.md.
 # The C ABI uses core's device handles and error state. Core's `ffi` is
 # turned on by this crate's own `ffi` feature, never here (#191).
-rust-fs-core = { version = "0.8.0", features = ["layers"] }
+rust-fs-core = { version = "0.8.1", features = ["layers"] }
 serde = { version = "1", features = ["derive"] }
 # The command-line tool's argument parser, behind the `cli` feature (see the
 # `rust-img-vmdk` target above). No derive: the builder API keeps the tool's
