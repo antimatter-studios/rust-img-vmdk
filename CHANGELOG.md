@@ -9,6 +9,29 @@ pull request; a release gathers them into a section here.
 
 ## [Unreleased]
 
+## [0.9.0] — 2027-01-01
+
+### Added
+
+- `VmdkReader::set_dirty` and `img.vmdk set dirty true|false` change only the header's `uncleanShutdown` byte, flush it, and leave the rest of the image as it was; unknown keys and malformed values are refused as usage errors, and `set backing` and `resize` still answer `not implemented`.
+
+### Changed
+
+- **VMDK builds against `rust-fs-core` 0.8.1.** The dependency moves to 0.8.1 so the image readers and filesystem drivers on the 0.8 series resolve one core.
+
+### Fixed
+
+- **Stream-optimized grain metadata is bounded by the image before it is read.**
+  A tiny crafted image declaring a 1 GiB grain is refused at open with a clean
+  error, and compressed-grain buffers allocate fallibly instead of aborting.
+- **`img.vmdk read -o` stages through a private temporary file.** The output no
+  longer follows or clobbers a predictable `.partial` path, and an output that
+  aliases the source image is refused.
+
+- **Dropping a `VmdkReader` releases its header and descriptor.** Since 0.8.0
+  every successful open leaked both, and every flush after a write leaked
+  another header (#205).
+
 ## [0.8.0] — 2026-12-22
 
 ### Added
@@ -601,7 +624,8 @@ pull request; a release gathers them into a section here.
 
 - `am-fs-core` dependency moves to 0.2.
 
-[Unreleased]: https://github.com/antimatter-studios/rust-img-vmdk/compare/v0.8.0...HEAD
+[Unreleased]: https://github.com/antimatter-studios/rust-img-vmdk/compare/v0.9.0...HEAD
+[0.9.0]: https://github.com/antimatter-studios/rust-img-vmdk/compare/v0.8.0...v0.9.0
 [0.8.0]: https://github.com/antimatter-studios/rust-img-vmdk/compare/v0.7.0...v0.8.0
 [0.7.0]: https://github.com/antimatter-studios/rust-img-vmdk/compare/v0.6.0...v0.7.0
 [0.6.0]: https://github.com/antimatter-studios/rust-img-vmdk/compare/v0.5.1...v0.6.0

@@ -38,6 +38,8 @@ States:
 | Salvage of damaged sparse VMDK extents with unknown guest ranges | Supported, read-only | 0.8.0 (#175) | antimatter-studios/rust-fs-core#526 | `salvage.rs`, `qemu_validation.rs` |
 | Large `streamOptimized` grains, read and salvaged in bounded memory | Supported, read-only | 0.8.0 (#179) | | `bounded_grain.rs` |
 | A quoted extent filename containing spaces | Supported | 0.8.0 (#197) | | `synthetic.rs`, `descriptor.rs` |
+| Stream-optimized grain metadata larger than both the image file and its virtual disk | Refused | 0.9.0 (#209) | | `corruption.rs` |
+| Dropping a reader releases all it allocated, and repeated flushes hold no more memory | Supported | 0.9.0 (#206) | | `bounded_grain.rs` |
 
 ## Writing
 
@@ -64,4 +66,6 @@ States:
 | `rust-img-vmdk doctor`, man pages, shell completions | Supported | 0.4.0 | | `tests/cli/test-names.sh`, `tests/cli/test-docs.sh` |
 | Building the tool from a checkout or a release tag with no other repository beside it, on Linux and Windows | Supported | 0.5.1 (#165) | | the `standalone` CI job |
 | `img.vmdk` `resize` (`--features cli`) | Supported | 0.8.0 (#199) | | `tests/cli/test-resize.sh` |
-| `img.vmdk` `set` | Not supported (`not implemented`, exit 3) | 0.4.0 | | `tests/cli/test-unsupported.sh` |
+| `img.vmdk` `set dirty true\|false` (`--features cli`) | Supported | 0.9.0 (#198) | | `tests/cli/test-set.sh` |
+| `img.vmdk` `set backing` | Not supported (`not implemented`, exit 3) | 0.4.0 | | `tests/cli/test-unsupported.sh` |
+| `img.vmdk read -o` stages through a private temporary file and refuses an output that aliases the source image | Supported | 0.9.0 (#209) | | `cli_read.rs`, `tests/cli/test-read.sh` |
