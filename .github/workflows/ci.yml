@@ -43,7 +43,7 @@ jobs:
         uses: actions/checkout@v4
         with:
           repository: antimatter-studios/rust-fs-core
-          ref: 95594bd352781e0429f8bf0a969a9d3f6b7147be
+          ref: 2d0f1b1b0a67ff025324b086466d4a22cf758df5
           path: rust-fs-core
       - name: Classify the change
         id: c
@@ -107,7 +107,7 @@ jobs:
           # that answers `--version` the way tier.sh requires. #121 made
           # allocation ask for the room with set_len, so the library pin moved
           # to the number the tooling already needed (#123).
-          ref: 95594bd352781e0429f8bf0a969a9d3f6b7147be
+          ref: 2d0f1b1b0a67ff025324b086466d4a22cf758df5
           path: rust-fs-core
       - uses: dtolnay/rust-toolchain@stable
         with:
@@ -224,7 +224,7 @@ jobs:
           repository: antimatter-studios/rust-fs-core
           # One checkout, the library AND the output-budget wrapper. See the
           # `test` job above for why it used to be two.
-          ref: 95594bd352781e0429f8bf0a969a9d3f6b7147be
+          ref: 2d0f1b1b0a67ff025324b086466d4a22cf758df5
           path: rust-fs-core
       - uses: dtolnay/rust-toolchain@stable
         with:
@@ -282,7 +282,7 @@ jobs:
       - uses: actions/checkout@v4
         with:
           repository: antimatter-studios/rust-fs-core
-          ref: 95594bd352781e0429f8bf0a969a9d3f6b7147be
+          ref: 2d0f1b1b0a67ff025324b086466d4a22cf758df5
           path: rust-fs-core
       - uses: dtolnay/rust-toolchain@stable
         with:
@@ -362,7 +362,7 @@ jobs:
           repository: antimatter-studios/rust-fs-core
           # One checkout, the library AND the output-budget wrapper. See the
           # `test` job above for why it used to be two.
-          ref: 95594bd352781e0429f8bf0a969a9d3f6b7147be
+          ref: 2d0f1b1b0a67ff025324b086466d4a22cf758df5
           path: rust-fs-core
       - name: install qemu-utils
         run: sudo apt-get update && sudo apt-get install -y --no-install-recommends qemu-utils
@@ -455,7 +455,7 @@ jobs:
           repository: antimatter-studios/rust-fs-core
           # One checkout, the library AND the output-budget wrapper. See the
           # `test` job above for why it used to be two.
-          ref: 95594bd352781e0429f8bf0a969a9d3f6b7147be
+          ref: 2d0f1b1b0a67ff025324b086466d4a22cf758df5
           path: rust-fs-core
       - name: install qemu-utils, jq and man
         run: sudo apt-get update && sudo apt-get install -y --no-install-recommends qemu-utils jq man-db
@@ -528,7 +528,7 @@ jobs:
       - uses: actions/checkout@v4
         with:
           repository: antimatter-studios/rust-fs-core
-          ref: 95594bd352781e0429f8bf0a969a9d3f6b7147be
+          ref: 2d0f1b1b0a67ff025324b086466d4a22cf758df5
           path: rust-fs-core
       - uses: dtolnay/rust-toolchain@stable
         with:
@@ -640,7 +640,7 @@ jobs:
       - uses: actions/checkout@v4
         with:
           repository: antimatter-studios/rust-fs-core
-          ref: 95594bd352781e0429f8bf0a969a9d3f6b7147be
+          ref: 2d0f1b1b0a67ff025324b086466d4a22cf758df5
           path: rust-fs-core
       - uses: dtolnay/rust-toolchain@stable
         with:
@@ -830,7 +830,7 @@ jobs:
       - uses: actions/checkout@v4
         with:
           repository: antimatter-studios/rust-fs-core
-          ref: 95594bd352781e0429f8bf0a969a9d3f6b7147be
+          ref: 2d0f1b1b0a67ff025324b086466d4a22cf758df5
           path: rust-fs-core
       - uses: dtolnay/rust-toolchain@stable
         with:
